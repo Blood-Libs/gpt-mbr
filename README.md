@@ -1,7 +1,7 @@
 # `gpt_mbr` — Pure Blood Zero-Alloc UEFI GPT & Legacy/Protective/Hybrid MBR Codec
 
 <!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/gpt-mbr@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/gpt-mbr@v0.1.0 --name gpt_mbr` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
 <!-- blood-libs:install:end -->
 
 Clean-room, zero-allocation binary codec for **UEFI Specification v2.10 Chapter 5 GUID
@@ -156,6 +156,27 @@ let disk_image: Vec<u8> = w.finish()?
   recognized via `is_extended()`, while recursive EBR linked-list walking is not performed.
 - **Maximum entry count safety cap:** `MAX_PARTITION_ENTRIES` is capped at `65,536` entries
   (8 MiB array at 128 B/entry) to prevent quadratic validation DoS on hostile inputs.
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `bytemuck` 1.4 + `gpt_disk_io` 0.17.0 + `gpt_disk_types` 0.16.1 using identical fixtures, identical FNV-1a 64-bit output checksums (`13543188827677579610`), ABBA interleaving, and `5×` liveness gates. Full harness and all 206 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 205-gpt-mbr Benchmark Workload (UEFI v2.10 GPT & Protective/Legacy MBR)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.016 ms/call | 0.190 ms/call | **Blood 11.83× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1884 KiB | 2200 KiB | -14% |
+| **Native ELF binary** (stripped release) | 160.6 KiB | 306.7 KiB | -48% |
+| **Release build time** (cold) | 1.9s | 5.7s | 3.0× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.073 ms/call | 0.225 ms/call | **Blood 3.08× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 16.4 KiB / **9.8 KiB** | 26.9 KiB / 11.6 KiB | -15% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 12.9 KiB / **9.0 KiB** | 23.1 KiB / 11.7 KiB | -23% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=30 executed=30 passed=30 failed=0 skipped=0 refused=0` (0.70s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 11.83× faster natively** (`0.016 ms` vs `0.190 ms`) and **Blood is 3.08× faster in WASM32** (-23% `Oz` gz), with `0 unsafe`, `caps: []`, -48% native ELF, and -14% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
 
 ## License
 
