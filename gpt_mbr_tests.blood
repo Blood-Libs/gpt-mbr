@@ -1,0 +1,1028 @@
+/// Comprehensive unit, interoperability, and corruption/edge-case test suite
+/// for `gpt_mbr` (UEFI Specification v2.10 Chapter 5 + upstream `google/gpt-disk-rs`
+/// parity vectors).
+namespace gpt_mbr
+
+priv fn make_guid_n(tag: u32, seq: u32) -> Guid {
+    Guid.from_fields(
+        tag,
+        (seq & 0xFFFFu32).to_u16(),
+        (0x4000u32 | ((seq >> 16u32) & 0x0FFFu32)).to_u16(),
+        0x80u8 | (seq & 0x3Fu32).to_u8(),
+        ((tag ^ seq) & 0xFFu32).to_u8(),
+        [0x10u8, 0x20u8, 0x30u8, 0x40u8, (tag & 0xFFu32).to_u8(), (seq & 0xFFu32).to_u8()],
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 1. IEEE CRC-32 Slicing-by-4 Verification
+// ---------------------------------------------------------------------------
+
+test "crc32_slicing4_standard_vectors_and_std_parity" {
+    assert crc32_slicing4([]) == 0u32
+    let check_bytes: Vec<u8> = std.bytes.of_str("123456789")
+    assert crc32_slicing4(check_bytes.view_of()) == 0xCBF4_3926u32
+    assert crc32_ieee(check_bytes.view_of()) == 0xCBF4_3926u32
+    assert std.hash.crc32(check_bytes.view_of()) == 0xCBF4_3926u32
+
+    // Incremental update matches one-shot across arbitrary split points.
+    let part_a: Vec<u8> = std.bytes.of_str("1234")
+    let part_b: Vec<u8> = std.bytes.of_str("56789")
+    let inc: u32 = crc32_slicing4_update(crc32_slicing4(part_a.view_of()), part_b.view_of())
+    assert inc == 0xCBF4_3926u32
+
+    // Exhaustive length parity (0..130 bytes) against std.hash.crc32.
+    let buf: [u8; 130] = [0u8; 130]
+    let i: u64 = 0u64
+    while i < 130u64 {
+        buf[i] = ((i * 73u64 + 19u64) & 0xFFu64).to_u8()
+        i += 1u64
+    }
+    let len: u64 = 0u64
+    while len <= 130u64 {
+        let s: u32 = crc32_slicing4(buf[0u64..len])
+        let h: u32 = std.hash.crc32(buf[0u64..len])
+        assert s == h
+        len += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. UEFI Mixed-Endian GUID Parse, Format, Fields & 22 Partition Type Constants
+// ---------------------------------------------------------------------------
+
+test "guid_mixed_endian_parse_format_and_errors" {
+    // Exact upstream uguid/gpt_disk_types test vector.
+    let g: Guid = Guid.from_fields(
+        0x0123_4567u32,
+        0x89ABu16,
+        0xCDEFu16,
+        0x01u8,
+        0x23u8,
+        [0x45u8, 0x67u8, 0x89u8, 0xABu8, 0xCDu8, 0xEFu8],
+    )
+    let expected_wire: [u8; 16] = [
+        0x67u8, 0x45u8, 0x23u8, 0x01u8,
+        0xABu8, 0x89u8,
+        0xEFu8, 0xCDu8,
+        0x01u8, 0x23u8,
+        0x45u8, 0x67u8, 0x89u8, 0xABu8, 0xCDu8, 0xEFu8,
+    ]
+    assert g.to_bytes() == expected_wire
+    assert g.time_low() == 0x0123_4567u32
+    assert g.time_mid() == 0x89ABu16
+    assert g.time_high_and_version() == 0xCDEFu16
+    assert g.clock_seq_hi() == 0x01u8
+    assert g.clock_seq_lo() == 0x23u8
+    assert g.to_str() == "01234567-89ab-cdef-0123-456789abcdef"
+
+    // Case-insensitive parse round-trip.
+    assert Guid.parse("01234567-89ab-cdef-0123-456789abcdef")? == g
+    assert Guid.parse("01234567-89AB-CDEF-0123-456789ABCDEF")? == g
+
+    // Zero-alloc format_into.
+    let fmt_buf: [u8; 36] = [0u8; 36]
+    assert g.format_into(mut fmt_buf)? == 36u64
+    assert Guid.parse_bytes(fmt_buf)? == g
+
+    // Version 4 RFC 4122 random constructor (upstream uguid vector).
+    let rnd: Guid = Guid.from_random_bytes([
+        104u8, 192u8, 95u8, 215u8, 120u8, 33u8, 249u8, 1u8,
+        102u8, 21u8, 171u8, 84u8, 233u8, 204u8, 68u8, 176u8,
+    ])
+    assert rnd.variant() == .Rfc4122
+    assert rnd.version() == 4u8
+    assert !rnd.is_zero()
+    assert GUID_ZERO.is_zero()
+
+    // Error rejections.
+    let r_len: Result<Guid, GptError> = try Guid.parse("01234567-89ab-cdef")
+    assert r_len == .Err(.InvalidGuidLength { length: 18u64 })
+    let r_sep: Result<Guid, GptError> = try Guid.parse("01234567_89ab-cdef-0123-456789abcdef")
+    assert r_sep == .Err(.InvalidGuidSeparator { pos: 8u64 })
+    let r_hex: Result<Guid, GptError> = try Guid.parse("0123456g-89ab-cdef-0123-456789abcdef")
+    assert r_hex == .Err(.InvalidGuidHex { pos: 7u64 })
+    let small: [u8; 10] = [0u8; 10]
+    let r_buf: Result<u64, GptError> = try g.format_into(mut small)
+    assert r_buf == .Err(.BufferTooSmall { needed: 36u64, available: 10u64 })
+}
+
+test "well_known_22_partition_type_guids" {
+    assert UNUSED == Guid.parse("00000000-0000-0000-0000-000000000000")?
+    assert EFI_SYSTEM == Guid.parse("c12a7328-f81f-11d2-ba4b-00a0c93ec93b")?
+    assert LEGACY_MBR == Guid.parse("024dee41-33e7-11d3-9d69-0008c781f39f")?
+    assert BIOS_BOOT == Guid.parse("21686148-6449-6e6f-744e-656564454649")?
+    assert MICROSOFT_RESERVED == Guid.parse("e3c9e316-0b5c-4db8-817d-f92df00215ae")?
+    assert MICROSOFT_BASIC_DATA == Guid.parse("ebd0a0a2-b9e5-4433-87c0-68b6b72699c7")?
+    assert MICROSOFT_LDM_METADATA == Guid.parse("5808c8aa-7e8f-42e0-85d2-e1e90434cfb3")?
+    assert MICROSOFT_LDM_DATA == Guid.parse("af9b60a0-1431-4f62-bc68-3311714a69ad")?
+    assert WINDOWS_RECOVERY == Guid.parse("de94bba4-06d1-4d40-a16a-bfd50179d6ac")?
+    assert LINUX_FILESYSTEM == Guid.parse("0fc63daf-8483-4772-8e79-3d69d8477de4")?
+    assert LINUX_SWAP == Guid.parse("0657fd6d-a4ab-43c4-84e5-0933c84b4f4f")?
+    assert LINUX_LVM == Guid.parse("e6d6d379-f507-44c2-a23c-238f2a3df928")?
+    assert LINUX_RAID == Guid.parse("a19d880f-05fc-4d3b-a006-743f0f84911e")?
+    assert LINUX_HOME == Guid.parse("933ac7e1-2eb4-4f13-b844-0e14e2aef915")?
+    assert LINUX_ROOT_X86_64 == Guid.parse("4f68bce3-e8cd-4db1-96e7-fbcaf984b709")?
+    assert LINUX_ROOT_ARM64 == Guid.parse("b921b045-1df0-41c3-af44-4c6f280d3fae")?
+    assert APPLE_HFS_PLUS == Guid.parse("48465300-0000-11aa-aa11-00306543ecac")?
+    assert APPLE_APFS == Guid.parse("7c3457ef-0000-11aa-aa11-00306543ecac")?
+    assert FREEBSD_UFS == Guid.parse("516e7cb6-6ecf-11d6-8ff8-00022d09712b")?
+    assert FREEBSD_ZFS == Guid.parse("516e7cba-6ecf-11d6-8ff8-00022d09712b")?
+    assert CHROMEOS_KERNEL == Guid.parse("fe3a2a5d-4f32-41a7-b725-accc3285a309")?
+    assert CHROMEOS_ROOTFS == Guid.parse("3cb8e202-3b7e-47dd-8a3c-7ff2a13cfcec")?
+
+    // BIOS_BOOT mixed-endian wire bytes spell ASCII "Hah!IdontNeedEFI".
+    let bios_ascii: str = std.text.from_utf8_slice(BIOS_BOOT.to_bytes())?
+    assert bios_ascii == "Hah!IdontNeedEFI"
+
+    assert known_partition_type_name(EFI_SYSTEM) == .Some("EFI System")
+    assert known_partition_type_name(LINUX_ROOT_ARM64) == .Some("Linux Root ARM64")
+    assert known_partition_type_name(APPLE_APFS) == .Some("Apple APFS")
+    assert known_partition_type_name(FREEBSD_ZFS) == .Some("FreeBSD ZFS")
+    assert known_partition_type_name(make_guid_n(0x9999u32, 1u32)) == .None
+}
+
+// ---------------------------------------------------------------------------
+// 3. CHS Geometry & Legacy / Protective / Hybrid MBR Tests
+// ---------------------------------------------------------------------------
+
+test "chs_lba_conversion_and_upstream_vectors" {
+    let geom: DiskGeometry = DiskGeometry.unknown()
+    assert geom.is_valid()
+
+    // Upstream gpt_disk_io/tests/test_mbr.rs vector: LBA 8191 -> CHS(0, 130, 2).
+    let .Some(c) = Chs.from_lba(8191u64, geom) else { assert false; return }
+    assert c.cylinder() == 0u16
+    assert c.head() == 130u8
+    assert c.sector() == 2u8
+    assert c.to_lba(geom) == .Some(8191u64)
+
+    // LBA 1 -> CHS(0, 0, 2) = protective_start().
+    assert Chs.from_lba(1u64, geom) == .Some(Chs.protective_start())
+    assert Chs.protective_start().to_lba(geom) == .Some(1u64)
+
+    // Boundary cylinder 1023, head 254, sector 63 fits; next LBA overflows CHS.
+    let max_lba: u64 = ((1023u64 * 255u64) + 254u64) * 63u64 + 62u64
+    let .Some(cmax) = Chs.from_lba(max_lba, geom) else { assert false; return }
+    assert cmax.cylinder() == 1023u16
+    assert cmax.head() == 254u8
+    assert cmax.sector() == 63u8
+    assert cmax.is_saturated()
+    assert cmax.to_lba(geom) == .Some(max_lba)
+    assert Chs.from_lba(max_lba + 1u64, geom) == .None
+
+    // Invalid ranges rejected.
+    assert Chs.new(1024u16, 0u8, 1u8) == .None
+    assert Chs.new(0u16, 0u8, 64u8) == .None
+    assert Chs.zero().to_lba(geom) == .None
+}
+
+test "mbr_protective_and_saturation_upstream_parity" {
+    // Upstream test_protective_mbr_size_in_lba vectors.
+    assert MasterBootRecord.protective(8192u64).partitions[0].size_in_lba == 8191u32
+    assert MasterBootRecord.protective(0xFFFF_FFFFu64).partitions[0].size_in_lba == 0xFFFF_FFFEu32
+    assert MasterBootRecord.protective(0x1_0000_0000u64).partitions[0].size_in_lba == 0xFFFF_FFFFu32
+    assert MasterBootRecord.protective(0x1_0000_0001u64).partitions[0].size_in_lba == 0xFFFF_FFFFu32
+    assert MasterBootRecord.protective(0x2_0000_0000u64).partitions[0].size_in_lba == 0xFFFF_FFFFu32
+
+    // Exact 512B protective MBR byte check against sgdisk 4 MiB (8192 blocks) SPARSE_DISK!
+    let pmbr: MasterBootRecord = MasterBootRecord.protective(8192u64)
+    let raw: [u8; 512] = [0u8; 512]
+    assert write_mbr_into(pmbr, mut raw)? == 512u64
+    // Offset 0x1BE..0x1CE: boot=0, start_chs=[0,2,0], os=0xEE, end_chs=[130,2,0], lba=1, size=8191 (0x1FFF)
+    assert raw[0x1BEu64] == 0u8
+    assert raw[0x1BFu64] == 0u8
+    assert raw[0x1C0u64] == 2u8
+    assert raw[0x1C1u64] == 0u8
+    assert raw[0x1C2u64] == 0xEEu8
+    assert raw[0x1C3u64] == 130u8
+    assert raw[0x1C4u64] == 2u8
+    assert raw[0x1C5u64] == 0u8
+    assert read_u32_le(raw, 0x1C6u64) == 1u32
+    assert read_u32_le(raw, 0x1CAu64) == 8191u32
+    assert raw[510] == 0x55u8
+    assert raw[511] == 0xAAu8
+
+    let view: MasterBootRecordView = MasterBootRecordView.parse(raw)?
+    assert view.is_protective_mbr()
+    assert !view.is_hybrid_mbr()
+    assert view.kind() == .Protective
+    assert view.is_bootstrap_code_zero()
+    assert view.active_partition_count() == 1u64
+    assert view.partitions[0].validate_geometry(DiskGeometry.unknown())
+    view.validate_partitions(8192u64)?
+}
+
+test "mbr_legacy_hybrid_and_validation_errors" {
+    let geom: DiskGeometry = DiskGeometry.unknown()
+    let mbr: MasterBootRecord = MasterBootRecord.empty()
+    mbr.bootstrap_code[0] = 0xFAu8
+    mbr.bootstrap_code[1] = 0x33u8
+    mbr.disk_signature = 0x1234_5678u32
+    mbr.copy_protected = MBR_COPY_PROTECTED
+    mbr.partitions[0] = MbrPartitionRecord {
+        boot_indicator: MBR_BOOT_ACTIVE,
+        start_chs: Chs.from_lba(2048u64, geom) ?? Chs.saturated(),
+        os_type: MBR_OS_FAT32_LBA,
+        end_chs: Chs.from_lba(4095u64, geom) ?? Chs.saturated(),
+        starting_lba: 2048u32,
+        size_in_lba: 2048u32,
+    }
+    mbr.partitions[1] = MbrPartitionRecord {
+        boot_indicator: MBR_BOOT_INACTIVE,
+        start_chs: Chs.from_lba(4096u64, geom) ?? Chs.saturated(),
+        os_type: MBR_OS_LINUX,
+        end_chs: Chs.from_lba(8191u64, geom) ?? Chs.saturated(),
+        starting_lba: 4096u32,
+        size_in_lba: 4096u32,
+    }
+    mbr.partitions[2] = MbrPartitionRecord {
+        boot_indicator: MBR_BOOT_INACTIVE,
+        start_chs: Chs.from_lba(8192u64, geom) ?? Chs.saturated(),
+        os_type: MBR_OS_EXTENDED_LBA,
+        end_chs: Chs.from_lba(10239u64, geom) ?? Chs.saturated(),
+        starting_lba: 8192u32,
+        size_in_lba: 2048u32,
+    }
+
+    let raw: [u8; 512] = [0u8; 512]
+    let _ = write_mbr_into(mbr, mut raw)?
+    let view: MasterBootRecordView = MasterBootRecordView.parse(raw)?
+    assert !view.is_protective_mbr()
+    assert !view.is_hybrid_mbr()
+    assert view.kind() == .Legacy
+    assert !view.is_bootstrap_code_zero()
+    assert view.is_copy_protected()
+    assert view.disk_signature == 0x1234_5678u32
+    assert view.active_partition_count() == 3u64
+    assert view.partitions[0].is_bootable()
+    assert view.partitions[2].is_extended()
+    assert view.partitions[0].validate_geometry(geom)
+    assert view.partitions[1].validate_geometry(geom)
+    view.validate_partitions(16384u64)?
+
+    // Hybrid MBR: slot 0 protective 0xEE + slot 1 FAT32 LBA 0x0C.
+    let hmbr: MasterBootRecord = MasterBootRecord.protective(16384u64)
+    hmbr.partitions[0].size_in_lba = 2047u32
+    hmbr.partitions[1] = mbr.partitions[0]
+    let hraw: [u8; 512] = [0u8; 512]
+    let _ = write_mbr_into(hmbr, mut hraw)?
+    let hview: MasterBootRecordView = MasterBootRecordView.parse(hraw)?
+    assert !hview.is_protective_mbr()
+    assert hview.is_hybrid_mbr()
+    assert hview.kind() == .Hybrid
+
+    // Overlapping legacy partitions fail validation.
+    let bad_mbr: MasterBootRecord = mbr
+    bad_mbr.partitions[1].starting_lba = 3000u32
+    let braw: [u8; 512] = [0u8; 512]
+    let _ = write_mbr_into(bad_mbr, mut braw)?
+    let bview: MasterBootRecordView = MasterBootRecordView.parse(braw)?
+    let ov_res: Result<(), GptError> = try bview.validate_partitions(16384u64)
+    assert ov_res == .Err(.InvalidMbrPartition { index: 1u8 })
+
+    // Corrupted boot signature fails parse.
+    braw[511] = 0x55u8
+    let sig_res: Result<MasterBootRecordView, GptError> = try MasterBootRecordView.parse(braw)
+    assert sig_res == .Err(.InvalidMbrSignature { found: 0x5555u16 })
+}
+
+// ---------------------------------------------------------------------------
+// 4. Upstream `gpt-disk-rs` / `sgdisk` Golden CRC-32 Interop Verification
+// ---------------------------------------------------------------------------
+
+test "upstream_sgdisk_golden_header_and_array_crc32_exact_parity" {
+    // Exact values from google/gpt-disk-rs/gpt_disk_io/tests/common/mod.rs & test_disk.rs
+    let disk_guid: Guid = Guid.parse("57a7feb6-8cd5-4922-b7bd-c78b0914e870")?
+    let type_guid: Guid = Guid.parse("ccf0994f-f7e0-4e26-a011-843e38aa2eac")?
+    let part_guid: Guid = Guid.parse("37c75ffd-8932-467a-9c56-8cf1f0456b12")?
+
+    let entry: GptPartitionEntry = GptPartitionEntry.new(
+        type_guid,
+        part_guid,
+        2048u64,
+        4096u64,
+        GptAttributes.empty(),
+        "hello world!",
+    )?
+
+    // Compute exact 128-entry (16,384-byte) partition array CRC-32 and verify == 0x9206adff.
+    let arr: Vec<u8> = Vec.filled<u8>(128u64 * 128u64, 0u8)
+    let _ = entry.write_into(mut arr.slice_mut(0u64, 128u64))?
+    let arr_crc_slice4: u32 = crc32_slicing4(arr.view_of())
+    let arr_crc_ieee: u32 = crc32_ieee(arr.view_of())
+    assert arr_crc_slice4 == 0x9206_ADFFu32
+    assert arr_crc_ieee == 0x9206_ADFFu32
+
+    // Primary header CRC-32 must match upstream 0xa4877843.
+    let pri: GptHeader = GptHeader {
+        signature: GPT_SIGNATURE,
+        revision: GPT_REVISION_1_0,
+        header_size: 92u32,
+        header_crc32: 0u32,
+        reserved: 0u32,
+        my_lba: 1u64,
+        alternate_lba: 8191u64,
+        first_usable_lba: 34u64,
+        last_usable_lba: 8158u64,
+        disk_guid: disk_guid,
+        partition_entry_lba: 2u64,
+        number_of_partition_entries: 128u32,
+        size_of_partition_entry: 128u32,
+        partition_entry_array_crc32: arr_crc_ieee,
+    }
+    assert pri.calculate_crc32() == 0xA487_7843u32
+
+    // Secondary header CRC-32 must match upstream 0xdbeb4c13.
+    let sec: GptHeader = GptHeader {
+        signature: GPT_SIGNATURE,
+        revision: GPT_REVISION_1_0,
+        header_size: 92u32,
+        header_crc32: 0u32,
+        reserved: 0u32,
+        my_lba: 8191u64,
+        alternate_lba: 1u64,
+        first_usable_lba: 34u64,
+        last_usable_lba: 8158u64,
+        disk_guid: disk_guid,
+        partition_entry_lba: 8159u64,
+        number_of_partition_entries: 128u32,
+        size_of_partition_entry: 128u32,
+        partition_entry_array_crc32: arr_crc_ieee,
+    }
+    assert sec.calculate_crc32() == 0xDBEB_4C13u32
+}
+
+// ---------------------------------------------------------------------------
+// 5. Full 512 B and 4096 B Round-Trips (Primary + Backup + Data Slices)
+// ---------------------------------------------------------------------------
+
+test "gpt_512b_full_roundtrip_diverse_partitions_and_data_slice" {
+    let disk_guid: Guid = make_guid_n(0xD15C_0512u32, 1u32)
+    let cfg: GptDiskConfig = GptDiskConfig.new(BlockSize.bs_512(), 128u64, disk_guid)
+    assert cfg.first_usable_lba()? == 34u64
+    assert cfg.last_usable_lba()? == 94u64
+    assert cfg.backup_array_lba()? == 95u64
+
+    let w: GptDiskWriter = GptDiskWriter.new(cfg)?
+    let g_efi: Guid = make_guid_n(0x1001u32, 1u32)
+    let g_root: Guid = make_guid_n(0x1002u32, 2u32)
+    let g_swap: Guid = make_guid_n(0x1003u32, 3u32)
+    let g_win: Guid = make_guid_n(0x1004u32, 4u32)
+    let g_zfs: Guid = make_guid_n(0x1005u32, 5u32)
+
+    let a_efi: GptAttributes = GptAttributes.empty().with_required_partition(true)
+    let a_root: GptAttributes = GptAttributes.empty()
+        .with_legacy_bios_bootable(true)
+        .with_type_specific(0xA55Au16)
+    let a_win: GptAttributes = GptAttributes.empty()
+        .with_no_block_io_protocol(true)
+        .with_type_specific(0x8000u16)
+
+    assert w.add_partition(EFI_SYSTEM, g_efi, 34u64, 41u64, a_efi, "EFI System")? == 0u32
+    assert w.add_partition(LINUX_ROOT_X86_64, g_root, 42u64, 59u64, a_root, "Linux Root")? == 1u32
+    assert w.add_partition(LINUX_SWAP, g_swap, 60u64, 67u64, GptAttributes.empty(), "Swap-Área")? == 2u32
+    assert w.add_partition(MICROSOFT_BASIC_DATA, g_win, 68u64, 81u64, a_win, "Dados-Usuário")? == 3u32
+    assert w.add_partition(FREEBSD_ZFS, g_zfs, 82u64, 94u64, GptAttributes.empty(), "ZFS-系统")? == 4u32
+
+    let img: Vec<u8> = w.finish()?
+    // Write recognizable bytes into partition 0 payload (LBA 34 = byte 34 * 512).
+    let p0_off: u64 = 34u64 * 512u64
+    img[p0_off] = 0xEBu8
+    img[p0_off + 1u64] = 0x58u8
+    img[p0_off + 2u64] = 0x90u8
+
+    let view: GptDiskView = GptDiskView.parse_strict(img.view_of(), BlockSize.bs_512())?
+    assert !view.is_backup_fallback()
+    assert view.has_valid_backup()
+    assert view.mbr.is_protective_mbr()
+    assert view.header.disk_guid == disk_guid
+    assert view.header.my_lba == 1u64
+    assert view.header.alternate_lba == 127u64
+    assert view.active_partition_count() == 5u64
+
+    let auto_view: GptDiskView = GptDiskView.parse_auto(img.view_of())?
+    assert auto_view.block_size == BlockSize.bs_512()
+    assert auto_view.active_partition_count() == 5u64
+
+    let .Some(efi) = view.find_first_by_type(EFI_SYSTEM) else { assert false; return }
+    assert efi.index == 0u32
+    assert efi.unique_guid == g_efi
+    assert efi.attributes.is_required_partition()
+    assert !efi.attributes.is_legacy_bios_bootable()
+    assert efi.size_in_blocks()? == 8u64
+    assert efi.size_in_bytes(BlockSize.bs_512())? == 4096u64
+    assert efi.name_str()? == "EFI System"
+    let p0_data: [u8] = view.partition_data_slice(efi)?
+    assert p0_data.len() == 4096u64
+    assert p0_data[0] == 0xEBu8 && p0_data[1] == 0x58u8 && p0_data[2] == 0x90u8
+
+    let .Some(root) = view.find_by_unique_guid(g_root) else { assert false; return }
+    assert root.index == 1u32
+    assert root.attributes.is_legacy_bios_bootable()
+    assert root.attributes.type_specific() == 0xA55Au16
+    assert root.name_str()? == "Linux Root"
+
+    let .Some(zfs) = view.find_first_by_type(FREEBSD_ZFS) else { assert false; return }
+    assert zfs.name_str()? == "ZFS-系统"
+}
+
+test "gpt_4096b_4kn_roundtrip_and_auto_detect" {
+    let disk_guid: Guid = make_guid_n(0xD15C_4096u32, 7u32)
+    // 128 entries * 128 B = 16,384 B = 4 blocks of 4096 B.
+    // Layout: LBA 0 MBR, LBA 1 PriHdr, LBA 2..5 PriArr, LBA 6..25 Usable (20 blks),
+    // LBA 26..29 BakArr, LBA 30 BakHdr -> total 31 blocks = 126,976 B.
+    let cfg: GptDiskConfig = GptDiskConfig.new(BlockSize.bs_4096(), 31u64, disk_guid)
+    assert cfg.array_blocks()? == 4u64
+    assert cfg.first_usable_lba()? == 6u64
+    assert cfg.last_usable_lba()? == 25u64
+    assert cfg.backup_array_lba()? == 26u64
+
+    let w: GptDiskWriter = GptDiskWriter.new(cfg)?
+    let _ = w.add_partition(EFI_SYSTEM, make_guid_n(0x4001u32, 1u32), 6u64, 7u64, GptAttributes.empty(), "ESP-4Kn")?
+    let _ = w.add_partition(APPLE_APFS, make_guid_n(0x4002u32, 2u32), 8u64, 15u64, GptAttributes.empty(), "APFS Container")?
+    let _ = w.add_partition(LINUX_ROOT_ARM64, make_guid_n(0x4003u32, 3u32), 16u64, 21u64, GptAttributes.empty(), "ARM64 Root")?
+    let _ = w.add_partition(WINDOWS_RECOVERY, make_guid_n(0x4004u32, 4u32), 22u64, 25u64, GptAttributes.empty(), "WinRE 4K")?
+
+    let img: Vec<u8> = w.finish()?
+    assert img.len() == 31u64 * 4096u64
+
+    // Trailing MBR block bytes (512..4096) and header tail (92..4096) must be zeroed.
+    assert img[512] == 0u8
+    assert img[4095] == 0u8
+    assert img[4096u64 + 92u64] == 0u8
+
+    let view: GptDiskView = GptDiskView.parse_strict(img.view_of(), BlockSize.bs_4096())?
+    assert view.block_size == BlockSize.bs_4096()
+    assert view.total_blocks == 31u64
+    assert view.active_partition_count() == 4u64
+    assert view.has_valid_backup()
+
+    // Auto-detection must detect 4096 B sector size automatically.
+    let auto_view: GptDiskView = GptDiskView.parse_auto(img.view_of())?
+    assert auto_view.block_size == BlockSize.bs_4096()
+    assert auto_view.header.disk_guid == disk_guid
+    assert auto_view.active_partition_count() == 4u64
+}
+
+// ---------------------------------------------------------------------------
+// 6. Extended Header Size (> 92B) & 256B Partition Entries
+// ---------------------------------------------------------------------------
+
+test "gpt_extended_header_size_and_256b_partition_entries" {
+    let disk_guid: Guid = make_guid_n(0xE256u32, 1u32)
+    // 16 entries * 256 B = 4,096 B = 8 blocks of 512 B.
+    let cfg: GptDiskConfig = GptDiskConfig {
+        block_size: BlockSize.bs_512(),
+        total_blocks: 32u64,
+        disk_guid: disk_guid,
+        num_partition_entries: 16u32,
+        partition_entry_size: 256u32,
+        write_protective_mbr: true,
+        write_backup: true,
+    }
+    let w: GptDiskWriter = GptDiskWriter.new(cfg)?
+    let _ = w.add_partition(LINUX_LVM, make_guid_n(0xE256u32, 2u32), 10u64, 15u64, GptAttributes.empty(), "LVM-256")?
+    let _ = w.add_partition(LINUX_RAID, make_guid_n(0xE256u32, 3u32), 16u64, 22u64, GptAttributes.empty(), "RAID-256")?
+    let img: Vec<u8> = w.finish()?
+
+    let v0: GptDiskView = GptDiskView.parse_strict(img.view_of(), BlockSize.bs_512())?
+    assert v0.header.size_of_partition_entry == 256u32
+    assert v0.active_partition_count() == 2u64
+
+    // Extend primary header_size from 92 to 128 bytes with non-zero vendor extension bytes
+    // and recompute header_crc32 over the full 128 bytes.
+    let pri_off: u64 = 512u64
+    write_u32_le(mut img.slice_mut(0u64, img.len()), pri_off + 12u64, 128u32)
+    img[pri_off + 92u64] = 0xAAu8
+    img[pri_off + 127u64] = 0x55u8
+    let ext_crc: u32 = calculate_header_block_crc32(img.view_of()[pri_off..pri_off + 512u64], 128u32)?
+    write_u32_le(mut img.slice_mut(0u64, img.len()), pri_off + 16u64, ext_crc)
+
+    let v1: GptDiskView = GptDiskView.parse_strict(img.view_of(), BlockSize.bs_512())?
+    assert v1.header.header_size == 128u32
+    assert v1.header.header_crc32 == ext_crc
+
+    // Flipping an extension byte at offset 127 must break header CRC-32!
+    img[pri_off + 127u64] = 0x54u8
+    let r_bad: Result<GptDiskView, GptError> = try GptDiskView.parse_strict(img.view_of(), BlockSize.bs_512())
+    assert r_bad is .Err(.HeaderCrcMismatch { .. })
+}
+
+// ---------------------------------------------------------------------------
+// 7. CRC-32 Mismatch, Primary->Backup Fallback & Cross-Validation Tests
+// ---------------------------------------------------------------------------
+
+priv fn build_small_512_disk() -> Vec<u8> fails { GptError } {
+    let cfg: GptDiskConfig = GptDiskConfig {
+        block_size: BlockSize.bs_512(),
+        total_blocks: 32u64,
+        disk_guid: make_guid_n(0xFA11u32, 1u32),
+        num_partition_entries: 16u32,
+        partition_entry_size: 128u32,
+        write_protective_mbr: true,
+        write_backup: true,
+    }
+    // array_blocks = 4 -> PriArr LBA 2..5, Usable LBA 6..26, BakArr LBA 27..30, BakHdr LBA 31
+    let w: GptDiskWriter = GptDiskWriter.new(cfg)?
+    let _ = w.add_partition(EFI_SYSTEM, make_guid_n(0xFA11u32, 2u32), 6u64, 15u64, GptAttributes.empty(), "EFI")?
+    let _ = w.add_partition(LINUX_FILESYSTEM, make_guid_n(0xFA11u32, 3u32), 16u64, 26u64, GptAttributes.empty(), "Root")?
+    w.finish()?
+}
+
+test "gpt_primary_corrupted_automatic_backup_fallback_and_strict_reject" {
+    let base: Vec<u8> = build_small_512_disk()?
+
+    // Case A: Corrupt Primary GPT signature ("EFI PART" -> "BAD PART")
+    let img_a: Vec<u8> = base.clone()
+    img_a[512] = 0x42u8
+    let strict_a: Result<GptDiskView, GptError> = try GptDiskView.parse_strict(img_a.view_of(), BlockSize.bs_512())
+    assert strict_a is .Err(.InvalidGptSignature { .. })
+    let fb_a: GptDiskView = GptDiskView.parse(img_a.view_of(), BlockSize.bs_512())?
+    assert fb_a.is_backup_fallback()
+    assert fb_a.primary_header == .None
+    assert fb_a.has_valid_backup()
+    assert fb_a.header.my_lba == 31u64
+    assert fb_a.active_partition_count() == 2u64
+
+    // Case B: Flip 1 bit in Primary Header -> HeaderCrcMismatch in strict, fallback in standard
+    let img_b: Vec<u8> = base.clone()
+    img_b[512u64 + 60u64] = img_b[512u64 + 60u64] ^ 0x01u8
+    let strict_b: Result<GptDiskView, GptError> = try GptDiskView.parse_strict(img_b.view_of(), BlockSize.bs_512())
+    assert strict_b is .Err(.HeaderCrcMismatch { .. })
+    let fb_b: GptDiskView = GptDiskView.parse(img_b.view_of(), BlockSize.bs_512())?
+    assert fb_b.is_backup_fallback()
+    assert fb_b.active_partition_count() == 2u64
+
+    // Case C: Flip 1 bit in Primary Partition Entry Array -> PartitionArrayCrcMismatch in strict, fallback in standard
+    let img_c: Vec<u8> = base.clone()
+    img_c[1024u64 + 64u64] = img_c[1024u64 + 64u64] ^ 0x80u8
+    let strict_c: Result<GptDiskView, GptError> = try GptDiskView.parse_strict(img_c.view_of(), BlockSize.bs_512())
+    assert strict_c is .Err(.PartitionArrayCrcMismatch { .. })
+    let fb_c: GptDiskView = GptDiskView.parse(img_c.view_of(), BlockSize.bs_512())?
+    assert fb_c.is_backup_fallback()
+    assert fb_c.active_partition_count() == 2u64
+
+    // Case D: Both Primary and Backup corrupted -> fails with Primary's error
+    let img_d: Vec<u8> = img_b.clone()
+    let bak_off: u64 = 31u64 * 512u64
+    img_d[bak_off] = 0x00u8
+    let both_bad: Result<GptDiskView, GptError> = try GptDiskView.parse(img_d.view_of(), BlockSize.bs_512())
+    assert both_bad is .Err(.HeaderCrcMismatch { .. })
+
+    // Case E: Primary valid, Backup corrupted -> parse keeps Primary (backup_header == None), parse_strict fails
+    let img_e: Vec<u8> = base.clone()
+    img_e[bak_off + 20u64] = 0x01u8
+    let ok_e: GptDiskView = GptDiskView.parse(img_e.view_of(), BlockSize.bs_512())?
+    assert !ok_e.is_backup_fallback()
+    assert !ok_e.has_valid_backup()
+    let strict_e: Result<GptDiskView, GptError> = try GptDiskView.parse_strict(img_e.view_of(), BlockSize.bs_512())
+    assert strict_e is .Err(.NonZeroHeaderReserved { .. })
+}
+
+test "gpt_primary_backup_cross_validation_mismatch" {
+    let img: Vec<u8> = build_small_512_disk()?
+    // Mutate Backup Header disk_guid AND recompute Backup Header CRC-32 so Backup alone is valid,
+    // then verify cross-validation catches PrimaryBackupMismatch!
+    let bak_off: u64 = 31u64 * 512u64
+    img[bak_off + 56u64] = img[bak_off + 56u64] ^ 0xFFu8
+    let new_crc: u32 = calculate_header_block_crc32(img.view_of()[bak_off..bak_off + 512u64], 92u32)?
+    write_u32_le(mut img.slice_mut(0u64, img.len()), bak_off + 16u64, new_crc)
+
+    let r: Result<GptDiskView, GptError> = try GptDiskView.parse(img.view_of(), BlockSize.bs_512())
+    assert r == .Err(.PrimaryBackupMismatch)
+}
+
+test "gpt_header_field_rejections" {
+    let base: Vec<u8> = build_small_512_disk()?
+    let block: [u8; 512] = [0u8; 512]
+    let i: u64 = 0u64
+    while i < 512u64 {
+        block[i] = base[512u64 + i]
+        i += 1u64
+    }
+
+    // Bad revision (recompute CRC so revision check itself triggers)
+    let b_rev: [u8; 512] = block
+    write_u32_le(mut b_rev, 8u64, 0x0002_0000u32)
+    assert (try GptHeader.parse_block(b_rev, 1u64, BlockSize.bs_512())) == .Err(.UnsupportedGptRevision { revision: 0x0002_0000u32 })
+
+    // header_size < 92
+    let b_hsz: [u8; 512] = block
+    write_u32_le(mut b_hsz, 12u64, 91u32)
+    assert (try GptHeader.parse_block(b_hsz, 1u64, BlockSize.bs_512())) == .Err(.InvalidHeaderSize { header_size: 91u32, block_size: 512u32 })
+
+    // Non-zero reserved
+    let b_res: [u8; 512] = block
+    write_u32_le(mut b_res, 20u64, 1u32)
+    assert (try GptHeader.parse_block(b_res, 1u64, BlockSize.bs_512())) == .Err(.NonZeroHeaderReserved { reserved: 1u32 })
+
+    // Wrong my_lba (valid CRC)
+    let b_lba: [u8; 512] = block
+    write_u64_le(mut b_lba, 24u64, 9u64)
+    let crc_lba: u32 = calculate_header_block_crc32(b_lba, 92u32)?
+    write_u32_le(mut b_lba, 16u64, crc_lba)
+    assert (try GptHeader.parse_block(b_lba, 1u64, BlockSize.bs_512())) == .Err(.HeaderMyLbaMismatch { expected: 1u64, actual: 9u64 })
+
+    // Invalid entry size (192 is not power of 2; 64 is < 128)
+    let b_esz: [u8; 512] = block
+    write_u32_le(mut b_esz, 84u64, 192u32)
+    let crc_esz: u32 = calculate_header_block_crc32(b_esz, 92u32)?
+    write_u32_le(mut b_esz, 16u64, crc_esz)
+    assert (try GptHeader.parse_block(b_esz, 1u64, BlockSize.bs_512())) == .Err(.InvalidPartitionEntrySize { entry_size: 192u32 })
+
+    // first_usable_lba > last_usable_lba
+    let b_rng: [u8; 512] = block
+    write_u64_le(mut b_rng, 40u64, 25u64)
+    write_u64_le(mut b_rng, 48u64, 10u64)
+    let crc_rng: u32 = calculate_header_block_crc32(b_rng, 92u32)?
+    write_u32_le(mut b_rng, 16u64, crc_rng)
+    assert (try GptHeader.parse_block(b_rng, 1u64, BlockSize.bs_512())) == .Err(.InvalidUsableRange { first_lba: 25u64, last_lba: 10u64 })
+}
+
+// ---------------------------------------------------------------------------
+// 8. Structural Validation: Overlap, Out-of-Usable-Range & Duplicate GUIDs
+// ---------------------------------------------------------------------------
+
+priv fn recompute_disk_crcs(mut img: Vec<u8>) fails { GptError } {
+    // Helper for small 32-block 512B disk (PriArr 1024..3072, BakArr 13824..15872, BakHdr 15872)
+    let len: u64 = img.len()
+    let arr_crc: u32 = crc32_ieee(img.view_of()[1024u64..3072u64])
+    // Copy primary array to backup array
+    let i: u64 = 0u64
+    while i < 2048u64 {
+        img[13824u64 + i] = img[1024u64 + i]
+        i += 1u64
+    }
+    write_u32_le(mut img.slice_mut(0u64, len), 512u64 + 88u64, arr_crc)
+    let pri_crc: u32 = calculate_header_block_crc32(img.view_of()[512u64..1024u64], 92u32)?
+    write_u32_le(mut img.slice_mut(0u64, len), 512u64 + 16u64, pri_crc)
+
+    write_u32_le(mut img.slice_mut(0u64, len), 15872u64 + 88u64, arr_crc)
+    let bak_crc: u32 = calculate_header_block_crc32(img.view_of()[15872u64..16384u64], 92u32)?
+    write_u32_le(mut img.slice_mut(0u64, len), 15872u64 + 16u64, bak_crc)
+}
+
+test "gpt_overlap_out_of_range_and_duplicate_guid_detection" {
+    // 1. Overlapping partitions (slot 0: 6..15, mutate slot 1 start from 16 -> 15)
+    let img_ov: Vec<u8> = build_small_512_disk()?
+    let len: u64 = img_ov.len()
+    write_u64_le(mut img_ov.slice_mut(0u64, len), 1024u64 + 128u64 + 32u64, 15u64)
+    recompute_disk_crcs(mut img_ov)?
+    let r_ov: Result<GptDiskView, GptError> = try GptDiskView.parse_strict(img_ov.view_of(), BlockSize.bs_512())
+    assert r_ov == .Err(.OverlappingPartitions { first_index: 0u32, second_index: 1u32 })
+
+    // 2. Partition extending beyond last_usable_lba (26 -> 27)
+    let img_oob: Vec<u8> = build_small_512_disk()?
+    write_u64_le(mut img_oob.slice_mut(0u64, len), 1024u64 + 128u64 + 40u64, 27u64)
+    recompute_disk_crcs(mut img_oob)?
+    let r_oob: Result<GptDiskView, GptError> = try GptDiskView.parse_strict(img_oob.view_of(), BlockSize.bs_512())
+    assert r_oob == .Err(.PartitionOutOfUsableRange { index: 1u32, start_lba: 16u64, end_lba: 27u64 })
+
+    // 3. Duplicate unique_guid across slot 0 and slot 1
+    let img_dup: Vec<u8> = build_small_512_disk()?
+    let k: u64 = 0u64
+    while k < 16u64 {
+        img_dup[1024u64 + 128u64 + 16u64 + k] = img_dup[1024u64 + 16u64 + k]
+        k += 1u64
+    }
+    recompute_disk_crcs(mut img_dup)?
+    let r_dup: Result<GptDiskView, GptError> = try GptDiskView.parse_strict(img_dup.view_of(), BlockSize.bs_512())
+    assert r_dup == .Err(.DuplicateUniqueGuid { first_index: 0u32, second_index: 1u32 })
+
+    // 4. Zero unique_guid allowed in standard parse, rejected in parse_strict
+    let img_zg: Vec<u8> = build_small_512_disk()?
+    let z: u64 = 0u64
+    while z < 16u64 {
+        img_zg[1024u64 + 16u64 + z] = 0u8
+        z += 1u64
+    }
+    recompute_disk_crcs(mut img_zg)?
+    let ok_std: GptDiskView = GptDiskView.parse(img_zg.view_of(), BlockSize.bs_512())?
+    assert ok_std.active_partition_count() == 2u64
+    let r_zg: Result<GptDiskView, GptError> = try GptDiskView.parse_strict(img_zg.view_of(), BlockSize.bs_512())
+    assert r_zg == .Err(.DuplicateUniqueGuid { first_index: 0u32, second_index: 0u32 })
+}
+
+// ---------------------------------------------------------------------------
+// 9. UTF-16LE Partition Names (ASCII, Accents, CJK, Emoji Surrogates, Errors)
+// ---------------------------------------------------------------------------
+
+test "utf16le_names_ascii_accents_cjk_emoji_and_surrogates" {
+    let cases: [str; 5] = [
+        "",
+        "EFI System Partition",
+        "Dados-Usuário-Café-São",
+        "系统分区-データ-Хран",
+        "Disk 🚀🔥💾 OK",
+    ]
+    let ci: u64 = 0u64
+    while ci < 5u64 {
+        let e: GptPartitionEntry = GptPartitionEntry.new(
+            LINUX_FILESYSTEM,
+            make_guid_n(0xAA00u32, ci.to_u32()),
+            34u64,
+            64u64,
+            GptAttributes.empty(),
+            cases[ci],
+        )?
+        assert e.name_str()? == cases[ci]
+        if ci == 0u64 {
+            assert e.name_is_empty()
+        } else {
+            assert !e.name_is_empty()
+        }
+        ci += 1u64
+    }
+
+    // Full 36-character non-NUL-terminated ASCII name (matching upstream test_partition_name).
+    let full36: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let e36: GptPartitionEntry = GptPartitionEntry.new(
+        LINUX_FILESYSTEM,
+        make_guid_n(0xAA36u32, 1u32),
+        34u64,
+        64u64,
+        GptAttributes.empty(),
+        full36,
+    )?
+    assert e36.name_str()? == full36
+
+    // 37 characters exceeds 36 UTF-16LE code units -> InvalidUtf8Name.
+    let too_long: Result<GptPartitionEntry, GptError> = try GptPartitionEntry.new(
+        LINUX_FILESYSTEM,
+        make_guid_n(0xAA37u32, 1u32),
+        34u64,
+        64u64,
+        GptAttributes.empty(),
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    )
+    assert too_long == .Err(.InvalidUtf8Name)
+
+    // Unpaired high surrogate (0xD800) after "abc": strict fails InvalidUtf16, lossy yields "abc\u{FFFD}"!
+    let bad_e: GptPartitionEntry = GptPartitionEntry.new(
+        LINUX_FILESYSTEM,
+        make_guid_n(0xAA99u32, 1u32),
+        34u64,
+        64u64,
+        GptAttributes.empty(),
+        "abc",
+    )?
+    bad_e.name_utf16le[6] = 0x00u8
+    bad_e.name_utf16le[7] = 0xD8u8
+    let out: [u8; 64] = [0u8; 64]
+    assert (try bad_e.name_utf8_into(mut out)) == .Err(.InvalidUtf16)
+    let lossy_len: u64 = bad_e.name_utf8_lossy_into(mut out)?
+    assert lossy_len == 6u64
+    assert out[0] == 0x61u8 && out[1] == 0x62u8 && out[2] == 0x63u8
+    assert out[3] == 0xEFu8 && out[4] == 0xBFu8 && out[5] == 0xBDu8
+}
+
+// ---------------------------------------------------------------------------
+// 10. Attributes, Sparse Slots & Writer Error Paths
+// ---------------------------------------------------------------------------
+
+test "gpt_attributes_bit_operations" {
+    let a: GptAttributes = GptAttributes.empty()
+    assert a.raw() == 0u64
+    assert !a.is_required_partition()
+    assert !a.is_no_block_io_protocol()
+    assert !a.is_legacy_bios_bootable()
+    assert a.type_specific() == 0u16
+
+    a = a.with_required_partition(true)
+        .with_no_block_io_protocol(true)
+        .with_legacy_bios_bootable(true)
+        .with_type_specific(0x1234u16)
+    assert a.raw() == 0x1234_0000_0000_0007u64
+    assert a.is_required_partition()
+    assert a.is_no_block_io_protocol()
+    assert a.is_legacy_bios_bootable()
+    assert a.type_specific() == 0x1234u16
+
+    a = a.with_no_block_io_protocol(false).with_type_specific(0xABCDu16)
+    assert a.raw() == 0xABCD_0000_0000_0005u64
+    assert a.is_required_partition()
+    assert !a.is_no_block_io_protocol()
+    assert a.is_legacy_bios_bootable()
+    assert a.type_specific() == 0xABCDu16
+}
+
+test "sparse_slots_all_entries_iter_and_writer_errors" {
+    let cfg: GptDiskConfig = GptDiskConfig {
+        block_size: BlockSize.bs_512(),
+        total_blocks: 40u64,
+        disk_guid: make_guid_n(0x5555u32, 0u32),
+        num_partition_entries: 32u32,
+        partition_entry_size: 128u32,
+        write_protective_mbr: true,
+        write_backup: true,
+    }
+    // array_blocks = 8 -> first_usable = 10, last_usable = 30
+    let buf: Vec<u8> = Vec.filled<u8>(cfg.image_size_bytes()?, 0u8)
+    let img_len: u64 = buf.len()
+    let sw: SliceGptWriter = SliceGptWriter.init(cfg, mut buf.slice_mut(0u64, img_len))?
+
+    let e0: GptPartitionEntry = GptPartitionEntry.new(EFI_SYSTEM, make_guid_n(0x5555u32, 1u32), 10u64, 14u64, GptAttributes.empty(), "Slot-0")?
+    let e5: GptPartitionEntry = GptPartitionEntry.new(LINUX_HOME, make_guid_n(0x5555u32, 2u32), 15u64, 20u64, GptAttributes.empty(), "Slot-5")?
+    let e31: GptPartitionEntry = GptPartitionEntry.new(CHROMEOS_KERNEL, make_guid_n(0x5555u32, 3u32), 21u64, 30u64, GptAttributes.empty(), "Slot-31")?
+
+    sw.set_partition_at(mut buf.slice_mut(0u64, img_len), 0u32, e0)?
+    sw.set_partition_at(mut buf.slice_mut(0u64, img_len), 5u32, e5)?
+    sw.set_partition_at(mut buf.slice_mut(0u64, img_len), 31u32, e31)?
+
+    // Reject overlapping partition in writer
+    let e_ov: GptPartitionEntry = GptPartitionEntry.new(LINUX_SWAP, make_guid_n(0x5555u32, 4u32), 20u64, 22u64, GptAttributes.empty(), "BadOv")?
+    let r_ov: Result<(), GptError> = try sw.set_partition_at(mut buf.slice_mut(0u64, img_len), 6u32, e_ov)
+    assert r_ov == .Err(.OverlappingPartitions { first_index: 5u32, second_index: 6u32 })
+
+    // Reject duplicate unique_guid in writer
+    let e_dup: GptPartitionEntry = GptPartitionEntry.new(LINUX_SWAP, make_guid_n(0x5555u32, 2u32), 10u64, 10u64, GptAttributes.empty(), "BadDup")?
+    let r_dup: Result<(), GptError> = try sw.set_partition_at(mut buf.slice_mut(0u64, img_len), 0u32, e_dup)
+    assert r_dup == .Err(.DuplicateUniqueGuid { first_index: 5u32, second_index: 0u32 })
+
+    let _ = sw.finish(mut buf.slice_mut(0u64, img_len))?
+    let view: GptDiskView = GptDiskView.parse_strict(buf.view_of(), BlockSize.bs_512())?
+
+    // partitions() skips unused slots -> exactly indices 0, 5, 31.
+    let it: GptPartitionIter = view.partitions()
+    let .Some(p0) = it.next() else { assert false; return }
+    let .Some(p1) = it.next() else { assert false; return }
+    let .Some(p2) = it.next() else { assert false; return }
+    assert it.next() == .None
+    assert p0.index == 0u32 && p1.index == 5u32 && p2.index == 31u32
+    assert p0.to_owned() == e0
+    assert p1.to_owned() == e5
+    assert p2.to_owned() == e31
+
+    // all_partition_entries() yields all 32 slots.
+    let all_it: GptPartitionIter = view.all_partition_entries()
+    let total_slots: u64 = 0u64
+    let used_slots: u64 = 0u64
+    loop {
+        let .Some(slot) = all_it.next() else { break }
+        total_slots += 1u64
+        if slot.is_used() {
+            used_slots += 1u64
+        }
+    }
+    assert total_slots == 32u64
+    assert used_slots == 3u64
+}
+
+test "writer_custom_hybrid_mbr_and_strict_missing_protective_mbr" {
+    let cfg: GptDiskConfig = GptDiskConfig {
+        block_size: BlockSize.bs_512(),
+        total_blocks: 32u64,
+        disk_guid: make_guid_n(0x4B00u32, 1u32),
+        num_partition_entries: 16u32,
+        partition_entry_size: 128u32,
+        write_protective_mbr: true,
+        write_backup: true,
+    }
+    let w: GptDiskWriter = GptDiskWriter.new(cfg)?
+    let hmbr: MasterBootRecord = MasterBootRecord.protective(32u64)
+    hmbr.partitions[0].size_in_lba = 5u32
+    hmbr.partitions[1] = MbrPartitionRecord {
+        boot_indicator: MBR_BOOT_ACTIVE,
+        start_chs: Chs.from_lba(6u64, DiskGeometry.unknown()) ?? Chs.saturated(),
+        os_type: MBR_OS_FAT32_LBA,
+        end_chs: Chs.from_lba(15u64, DiskGeometry.unknown()) ?? Chs.saturated(),
+        starting_lba: 6u32,
+        size_in_lba: 10u32,
+    }
+    w.set_custom_mbr(hmbr)
+    let _ = w.add_partition(EFI_SYSTEM, make_guid_n(0x4B00u32, 2u32), 6u64, 15u64, GptAttributes.empty(), "HybridESP")?
+    let img: Vec<u8> = w.finish()?
+
+    // Standard parse accepts Hybrid MBR; strict parse requires pure Protective MBR.
+    let v: GptDiskView = GptDiskView.parse(img.view_of(), BlockSize.bs_512())?
+    assert v.mbr.is_hybrid_mbr()
+    assert v.mbr.kind() == .Hybrid
+    assert v.active_partition_count() == 1u64
+
+    let strict_r: Result<GptDiskView, GptError> = try GptDiskView.parse_strict(img.view_of(), BlockSize.bs_512())
+    assert strict_r == .Err(.MissingProtectiveMbr)
+}
+
+test "disk_size_and_block_size_error_paths" {
+    assert (try BlockSize.new(256u32)) == .Err(.InvalidBlockSize { block_size: 256u32 })
+    assert (try BlockSize.new(512u32)) == .Ok(BlockSize.bs_512())
+    assert (try BlockSize.new(4096u32)) == .Ok(BlockSize.bs_4096())
+
+    let tiny: [u8; 1024] = [0u8; 1024]
+    assert (try GptDiskView.parse(tiny, BlockSize.bs_512())) is .Err(.InvalidDiskSize { .. })
+
+    let unaligned: [u8; 4097] = [0u8; 4097]
+    assert (try GptDiskView.parse(unaligned, BlockSize.bs_512())) is .Err(.InvalidDiskSize { .. })
+
+    // Config too small to hold MBR + PriHdr + PriArr + 1 Usable + BakArr + BakHdr
+    let bad_cfg: GptDiskConfig = GptDiskConfig.new(BlockSize.bs_512(), 60u64, make_guid_n(1u32, 1u32))
+    assert (try bad_cfg.validate()) is .Err(.InvalidUsableRange { .. })
+}
+
+test "lba_range_and_checked_arithmetic_boundaries" {
+    assert LbaRange.new(10u64, 9u64) == .None
+    let .Some(r) = LbaRange.new(1u64, 2u64) else { assert false; return }
+    assert r.num_blocks()? == 2u64
+    assert r.num_bytes(BlockSize.bs_512())? == 1024u64
+    assert r.start_byte(BlockSize.bs_512())? == 512u64
+    assert r.end_byte_exclusive(BlockSize.bs_512())? == 1536u64
+
+    let .Some(full) = LbaRange.new(0u64, std.u64.MAX) else { assert false; return }
+    assert (try full.num_blocks()) == .Err(.IntegerOverflow)
+    assert (try checked_add_u64(std.u64.MAX, 1u64)) == .Err(.IntegerOverflow)
+    assert (try checked_mul_u64(std.u64.MAX, 2u64)) == .Err(.IntegerOverflow)
+    assert checked_mul_u64(std.u64.MAX, 0u64)? == 0u64
+}
+
+test "gpt_header_and_entry_binary_serialization_roundtrip" {
+    let dg: Guid = make_guid_n(0x7777u32, 1u32)
+    let hdr: GptHeader = GptHeader {
+        signature: GPT_SIGNATURE,
+        revision: GPT_REVISION_1_0,
+        header_size: 92u32,
+        header_crc32: 0u32,
+        reserved: 0u32,
+        my_lba: 1u64,
+        alternate_lba: 1023u64,
+        first_usable_lba: 34u64,
+        last_usable_lba: 990u64,
+        disk_guid: dg,
+        partition_entry_lba: 2u64,
+        number_of_partition_entries: 128u32,
+        size_of_partition_entry: 128u32,
+        partition_entry_array_crc32: 0x1234_5678u32,
+    }
+    hdr.header_crc32 = hdr.calculate_crc32()
+    assert hdr.revision_major() == 1u16
+    assert hdr.revision_minor() == 0u16
+    assert hdr.partition_array_bytes()? == 16384u64
+    assert hdr.partition_array_blocks(BlockSize.bs_512())? == 32u64
+    assert hdr.partition_array_blocks(BlockSize.bs_4096())? == 4u64
+
+    let blk: [u8; 512] = [0u8; 512]
+    assert hdr.write_into(mut blk)? == 92u64
+    let parsed_hdr: GptHeader = GptHeader.parse_block(blk, 1u64, BlockSize.bs_512())?
+    assert parsed_hdr == hdr
+
+    let small: [u8; 64] = [0u8; 64]
+    assert (try hdr.write_into(mut small)) == .Err(.BufferTooSmall { needed: 92u64, available: 64u64 })
+
+    let ent: GptPartitionEntry = GptPartitionEntry.new(
+        MICROSOFT_RESERVED,
+        make_guid_n(0x7777u32, 2u32),
+        34u64,
+        290u64,
+        GptAttributes.empty().with_required_partition(true),
+        "MSR-Partition",
+    )?
+    let ebuf: [u8; 128] = [0u8; 128]
+    assert ent.write_into(mut ebuf)? == 128u64
+    assert GptPartitionEntry.parse(ebuf)? == ent
+    assert (try ent.write_into(mut small)) == .Err(.BufferTooSmall { needed: 128u64, available: 64u64 })
+}
+
+test "utf8_to_utf16le_invalid_sequences_and_require_nul" {
+    let dst: [u8; 72] = [0u8; 72]
+
+    // Overlong 2-byte UTF-8 for ASCII 'A' (0xC1 0x81)
+    assert (try utf8_to_utf16le_into([0xC1u8, 0x81u8], mut dst, false)) == .Err(.InvalidUtf8Name)
+    // Truncated 3-byte UTF-8
+    assert (try utf8_to_utf16le_into([0xE2u8, 0x82u8], mut dst, false)) == .Err(.InvalidUtf8Name)
+    // UTF-8 encoded surrogate U+D800 (0xED 0xA0 0x80)
+    assert (try utf8_to_utf16le_into([0xEDu8, 0xA0u8, 0x80u8], mut dst, false)) == .Err(.InvalidUtf8Name)
+    // Embedded NUL byte
+    assert (try utf8_to_utf16le_into([0x41u8, 0x00u8, 0x42u8], mut dst, false)) == .Err(.InvalidUtf8Name)
+
+    // require_nul = true allows 35 ASCII chars (leaving trailing 0x0000), rejects 36
+    let s35: Vec<u8> = std.bytes.of_str("12345678901234567890123456789012345")
+    let s36: Vec<u8> = std.bytes.of_str("123456789012345678901234567890123456")
+    assert utf8_to_utf16le_into(s35.view_of(), mut dst, true)? == 35u64
+    assert dst[70] == 0u8 && dst[71] == 0u8
+    assert (try utf8_to_utf16le_into(s36.view_of(), mut dst, true)) == .Err(.InvalidUtf8Name)
+    assert utf8_to_utf16le_into(s36.view_of(), mut dst, false)? == 36u64
+}
+
+test "mbr_write_block_4096_and_from_view_roundtrip" {
+    let mbr: MasterBootRecord = MasterBootRecord.protective(2048u64)
+    mbr.disk_signature = 0xCAFE_BABEu32
+    mbr.bootstrap_code[0] = 0x90u8
+    mbr.bootstrap_code[439] = 0xC3u8
+
+    let blk: Vec<u8> = Vec.filled<u8>(4096u64, 0xFFu8)
+    assert write_mbr_block_into(mbr, BlockSize.bs_4096(), mut blk.slice_mut(0u64, 4096u64))? == 4096u64
+    assert blk[0] == 0x90u8
+    assert blk[439] == 0xC3u8
+    assert blk[510] == 0x55u8 && blk[511] == 0xAAu8
+    assert blk[512] == 0u8 && blk[4095] == 0u8
+
+    let view: MasterBootRecordView = MasterBootRecordView.parse(blk.view_of())?
+    let owned: MasterBootRecord = MasterBootRecord.from_view(view)
+    assert owned == mbr
+
+    let zero_buf: [u8; 512] = [0u8; 512]
+    let uv: MasterBootRecordView = MasterBootRecordView.parse_unchecked_signature(zero_buf)?
+    assert uv.boot_signature == 0u16
+    assert !uv.is_protective_mbr()
+    assert uv.kind() == .Empty
+}

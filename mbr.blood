@@ -1,0 +1,566 @@
+/// Legacy, Protective, and Hybrid Master Boot Record (MBR) binary codec
+/// (UEFI Specification v2.10 Section 5.2): 512-byte layout, CHS/LBA geometry
+/// conversion and validation, `is_protective_mbr()` / `is_hybrid_mbr()` detection,
+/// zero-allocation `MasterBootRecordView`, and zero-allocation `write_mbr_into`.
+namespace gpt_mbr
+
+/// Active/bootable MBR partition indicator (`0x80`).
+pub const MBR_BOOT_ACTIVE: u8 = 0x80u8
+
+/// Inactive/non-bootable MBR partition indicator (`0x00`).
+pub const MBR_BOOT_INACTIVE: u8 = 0x00u8
+
+/// Copy-protected marker stored in MBR bytes `444..446` (`0x5A5A` LE).
+pub const MBR_COPY_PROTECTED: u16 = 0x5A5Au16
+
+// Common MBR OS Type indicators (UEFI v2.10 Section 5.2.2 & legacy DOS/Linux/BSD).
+pub const MBR_OS_EMPTY: u8 = 0x00u8
+pub const MBR_OS_FAT12: u8 = 0x01u8
+pub const MBR_OS_FAT16_SMALL: u8 = 0x04u8
+pub const MBR_OS_EXTENDED_CHS: u8 = 0x05u8
+pub const MBR_OS_FAT16: u8 = 0x06u8
+pub const MBR_OS_NTFS: u8 = 0x07u8
+pub const MBR_OS_FAT32_CHS: u8 = 0x0Bu8
+pub const MBR_OS_FAT32_LBA: u8 = 0x0Cu8
+pub const MBR_OS_FAT16_LBA: u8 = 0x0Eu8
+pub const MBR_OS_EXTENDED_LBA: u8 = 0x0Fu8
+pub const MBR_OS_LINUX_SWAP: u8 = 0x82u8
+pub const MBR_OS_LINUX: u8 = 0x83u8
+pub const MBR_OS_LINUX_LVM: u8 = 0x8Eu8
+pub const MBR_OS_FREEBSD: u8 = 0xA5u8
+pub const MBR_OS_APPLE_HFS: u8 = 0xAFu8
+pub const MBR_OS_GPT_PROTECTIVE: u8 = 0xEEu8
+pub const MBR_OS_EFI_SYSTEM: u8 = 0xEFu8
+
+/// Legacy Cylinder-Head-Sector disk geometry for CHS <-> LBA conversion.
+@derive(Copy, Eq, Show)
+pub struct DiskGeometry {
+    pub heads_per_cylinder: u32
+    pub sectors_per_track: u32
+}
+
+/// Standard fallback geometry used by `gdisk` / UEFI tools (`HPC=255, SPT=63`).
+pub fn DiskGeometry.unknown() -> DiskGeometry {
+    DiskGeometry { heads_per_cylinder: 255u32, sectors_per_track: 63u32 }
+}
+
+pub fn DiskGeometry.is_valid(g: DiskGeometry) -> bool {
+    g.heads_per_cylinder > 0u32 && g.heads_per_cylinder <= 256u32
+        && g.sectors_per_track > 0u32 && g.sectors_per_track <= 63u32
+}
+
+/// 3-byte MBR Cylinder/Head/Sector address:
+/// - `raw[0]`: 8-bit head (`0..=255`)
+/// - `raw[1]`: bits `7..6` = upper 2 bits of cylinder, bits `5..0` = 6-bit sector (`1..=63`)
+/// - `raw[2]`: lower 8 bits of cylinder (`0..=1023` total)
+@derive(Copy, Eq, Show)
+pub struct Chs {
+    pub raw: [u8; 3]
+}
+
+pub fn Chs.zero() -> Chs {
+    Chs { raw: [0u8, 0u8, 0u8] }
+}
+
+/// Protective MBR start CHS for LBA 1 (`CHS = 0/0/2`, bytes `[0x00, 0x02, 0x00]`).
+pub fn Chs.protective_start() -> Chs {
+    Chs { raw: [0x00u8, 0x02u8, 0x00u8] }
+}
+
+/// Saturated CHS sentinel (`[0xFF, 0xFF, 0xFF]`) used when LBA exceeds 1024-cylinder CHS capacity.
+pub fn Chs.saturated() -> Chs {
+    Chs { raw: [0xFFu8, 0xFFu8, 0xFFu8] }
+}
+
+/// Construct a CHS triplet. Returns `.None` if `cylinder > 1023` or `sector > 63`.
+pub fn Chs.new(cylinder: u16, head: u8, sector: u8) -> Option<Chs> {
+    if (cylinder & 0xFC00u16) != 0u16 || (sector & 0xC0u8) != 0u8 {
+        return .None
+    }
+    let b1: u8 = ((cylinder & 0x0300u16) >> 2u16).to_u8() | (sector & 0x3Fu8)
+    let b2: u8 = (cylinder & 0x00FFu16).to_u8()
+    .Some(Chs { raw: [head, b1, b2] })
+}
+
+/// 10-bit cylinder number (`0..=1023`).
+@inline(always)
+pub fn Chs.cylinder(c: Chs) -> u16 {
+    let hi: u16 = (c.raw[1] & 0xC0u8).to_u16() << 2u16
+    hi | c.raw[2].to_u16()
+}
+
+/// 8-bit head number (`0..=255`).
+@inline(always)
+pub fn Chs.head(c: Chs) -> u8 {
+    c.raw[0]
+}
+
+/// 6-bit 1-based sector number (`0..=63`).
+@inline(always)
+pub fn Chs.sector(c: Chs) -> u8 {
+    c.raw[1] & 0x3Fu8
+}
+
+/// Returns `true` if all 3 CHS bytes are zero.
+@inline(always)
+pub fn Chs.is_zero(c: Chs) -> bool {
+    c.raw[0] == 0u8 && c.raw[1] == 0u8 && c.raw[2] == 0u8
+}
+
+/// Returns `true` if this CHS address is one of the standard LBA-overflow sentinels
+/// (`[0xFE, 0xFF, 0xFF]` = CHS 1023/254/63 or `[0xFF, 0xFF, 0xFF]` = CHS 1023/255/63).
+@inline(always)
+pub fn Chs.is_saturated(c: Chs) -> bool {
+    (c.raw[0] == 0xFEu8 || c.raw[0] == 0xFFu8) && c.raw[1] == 0xFFu8 && c.raw[2] == 0xFFu8
+}
+
+/// Convert an LBA to CHS using `geom`. Returns `.None` if geometry is invalid or
+/// the LBA does not fit in 10-bit cylinder / 8-bit head / 6-bit sector encoding.
+pub fn Chs.from_lba(lba: u64, geom: DiskGeometry) -> Option<Chs> {
+    if !geom.is_valid() {
+        return .None
+    }
+    let hpc: u64 = geom.heads_per_cylinder.to_u64()
+    let spt: u64 = geom.sectors_per_track.to_u64()
+    let spc: u64 = hpc * spt
+    if spc == 0u64 {
+        return .None
+    }
+    let cyl: u64 = lba / spc
+    let head: u64 = (lba / spt) % hpc
+    let sec: u64 = (lba % spt) + 1u64
+    if cyl > 1023u64 || head > 255u64 || sec > 63u64 {
+        return .None
+    }
+    Chs.new(cyl.to_u16(), head.to_u8(), sec.to_u8())
+}
+
+/// Convert a CHS address to LBA using `geom`: `((C * HPC) + H) * SPT + (S - 1)`.
+/// Returns `.None` if geometry is invalid, `sector == 0`, `head >= HPC`, or `sector > SPT`.
+pub fn Chs.to_lba(c: Chs, geom: DiskGeometry) -> Option<u64> {
+    if !geom.is_valid() {
+        return .None
+    }
+    let sec: u64 = c.sector().to_u64()
+    let head: u64 = c.head().to_u64()
+    let cyl: u64 = c.cylinder().to_u64()
+    let hpc: u64 = geom.heads_per_cylinder.to_u64()
+    let spt: u64 = geom.sectors_per_track.to_u64()
+    if sec == 0u64 || sec > spt || head >= hpc {
+        return .None
+    }
+    .Some(((cyl * hpc) + head) * spt + (sec - 1u64))
+}
+
+/// 16-byte MBR Partition Record (UEFI Specification v2.10 Table 5-2).
+@derive(Copy, Eq, Show)
+pub struct MbrPartitionRecord {
+    pub boot_indicator: u8
+    pub start_chs: Chs
+    pub os_type: u8
+    pub end_chs: Chs
+    pub starting_lba: u32
+    pub size_in_lba: u32
+}
+
+pub fn MbrPartitionRecord.empty() -> MbrPartitionRecord {
+    MbrPartitionRecord {
+        boot_indicator: 0u8,
+        start_chs: Chs.zero(),
+        os_type: MBR_OS_EMPTY,
+        end_chs: Chs.zero(),
+        starting_lba: 0u32,
+        size_in_lba: 0u32,
+    }
+}
+
+@inline(always)
+pub fn MbrPartitionRecord.is_empty(r: MbrPartitionRecord) -> bool {
+    r.os_type == MBR_OS_EMPTY
+}
+
+@inline(always)
+pub fn MbrPartitionRecord.is_bootable(r: MbrPartitionRecord) -> bool {
+    r.boot_indicator == MBR_BOOT_ACTIVE
+}
+
+@inline(always)
+pub fn MbrPartitionRecord.is_gpt_protective(r: MbrPartitionRecord) -> bool {
+    r.os_type == MBR_OS_GPT_PROTECTIVE
+}
+
+@inline(always)
+pub fn MbrPartitionRecord.is_efi_system(r: MbrPartitionRecord) -> bool {
+    r.os_type == MBR_OS_EFI_SYSTEM
+}
+
+@inline(always)
+pub fn MbrPartitionRecord.is_extended(r: MbrPartitionRecord) -> bool {
+    r.os_type == MBR_OS_EXTENDED_CHS || r.os_type == MBR_OS_EXTENDED_LBA
+}
+
+/// Inclusive LBA range `[starting_lba ..= starting_lba + size_in_lba - 1]`.
+/// Returns `.None` for empty partitions (`size_in_lba == 0`).
+pub fn MbrPartitionRecord.lba_range(r: MbrPartitionRecord) -> Option<LbaRange> {
+    if r.os_type == MBR_OS_EMPTY || r.size_in_lba == 0u32 {
+        return .None
+    }
+    let start: u64 = r.starting_lba.to_u64()
+    let end: u64 = start + r.size_in_lba.to_u64() - 1u64
+    .Some(LbaRange { start: start, end: end })
+}
+
+/// Validate that `start_chs` and `end_chs` match `starting_lba` and `ending_lba` under `geom`
+/// (allowing standard LBA-overflow saturation sentinels `[0xFE|0xFF, 0xFF, 0xFF]`).
+pub fn MbrPartitionRecord.validate_geometry(r: MbrPartitionRecord, geom: DiskGeometry) -> bool {
+    if r.is_empty() {
+        return r.starting_lba == 0u32 && r.size_in_lba == 0u32
+            && r.start_chs.is_zero() && r.end_chs.is_zero()
+    }
+    let .Some(range) = r.lba_range() else { return false }
+    let start_ok: bool = match Chs.from_lba(range.start, geom) {
+        .Some(expected) => r.start_chs == expected,
+        .None => r.start_chs.is_saturated(),
+    }
+    let end_ok: bool = match Chs.from_lba(range.end, geom) {
+        .Some(expected) => r.end_chs == expected,
+        .None => r.end_chs.is_saturated(),
+    }
+    start_ok && end_ok
+}
+
+/// Parse one 16-byte MBR Partition Record from `buf[0..16]`.
+pub fn MbrPartitionRecord.parse(buf: [u8]) -> MbrPartitionRecord fails { GptError } {
+    if buf.len() < 16u64 {
+        fail .Truncated { needed: 16u64, available: buf.len() }
+    }
+    MbrPartitionRecord {
+        boot_indicator: buf[0],
+        start_chs: Chs { raw: [buf[1], buf[2], buf[3]] },
+        os_type: buf[4],
+        end_chs: Chs { raw: [buf[5], buf[6], buf[7]] },
+        starting_lba: read_u32_le(buf, 8u64),
+        size_in_lba: read_u32_le(buf, 12u64),
+    }
+}
+
+/// Serialize one 16-byte MBR Partition Record into `out[0..16]`.
+pub fn MbrPartitionRecord.write_into(r: MbrPartitionRecord, mut out: [u8]) -> u64 fails { GptError } {
+    if out.len() < 16u64 {
+        fail .BufferTooSmall { needed: 16u64, available: out.len() }
+    }
+    out[0] = r.boot_indicator
+    out[1] = r.start_chs.raw[0]
+    out[2] = r.start_chs.raw[1]
+    out[3] = r.start_chs.raw[2]
+    out[4] = r.os_type
+    out[5] = r.end_chs.raw[0]
+    out[6] = r.end_chs.raw[1]
+    out[7] = r.end_chs.raw[2]
+    write_u32_le(mut out, 8u64, r.starting_lba)
+    write_u32_le(mut out, 12u64, r.size_in_lba)
+    16u64
+}
+
+/// High-level classification of a valid Master Boot Record.
+@derive(Copy, Eq, Show)
+pub enum MbrKind {
+    /// All four MBR partition slots are empty (`os_type == 0x00`).
+    Empty
+    /// UEFI Protective MBR: one `0xEE` partition starting at LBA 1 covering the disk,
+    /// with the remaining 3 slots empty.
+    Protective
+    /// Hybrid MBR: contains a `0xEE` protective entry alongside one or more legacy partitions.
+    Hybrid
+    /// Classic Legacy MBR: one or more non-`0xEE` DOS/BIOS partitions.
+    Legacy
+}
+
+/// Zero-allocation view of a 512-byte Master Boot Record borrowing `bootstrap_code[0..440]`
+/// directly from the underlying disk image slice.
+@derive(Copy, Eq)
+pub struct MasterBootRecordView {
+    pub bootstrap_code: [u8]
+    pub disk_signature: u32
+    pub copy_protected: u16
+    pub partitions: [MbrPartitionRecord; 4]
+    pub boot_signature: u16
+}
+
+/// Parse a 512-byte Master Boot Record without requiring the `0xAA55` boot signature.
+pub fn MasterBootRecordView.parse_unchecked_signature(buf: [u8]) -> MasterBootRecordView fails { GptError } {
+    if buf.len() < MBR_SIZE {
+        fail .Truncated { needed: MBR_SIZE, available: buf.len() }
+    }
+    let p0: MbrPartitionRecord = MbrPartitionRecord.parse(buf[446u64..462u64])?
+    let p1: MbrPartitionRecord = MbrPartitionRecord.parse(buf[462u64..478u64])?
+    let p2: MbrPartitionRecord = MbrPartitionRecord.parse(buf[478u64..494u64])?
+    let p3: MbrPartitionRecord = MbrPartitionRecord.parse(buf[494u64..510u64])?
+    MasterBootRecordView {
+        bootstrap_code: buf[0u64..440u64],
+        disk_signature: read_u32_le(buf, 440u64),
+        copy_protected: read_u16_le(buf, 444u64),
+        partitions: [p0, p1, p2, p3],
+        boot_signature: read_u16_le(buf, 510u64),
+    }
+}
+
+/// Parse and validate a 512-byte Master Boot Record (requiring boot signature `0x55 0xAA`).
+pub fn MasterBootRecordView.parse(buf: [u8]) -> MasterBootRecordView fails { GptError } {
+    let view: MasterBootRecordView = MasterBootRecordView.parse_unchecked_signature(buf)?
+    if view.boot_signature != MBR_BOOT_SIGNATURE {
+        fail .InvalidMbrSignature { found: view.boot_signature }
+    }
+    view
+}
+
+/// Returns `true` if all 440 bytes of `bootstrap_code` are zero.
+pub fn MasterBootRecordView.is_bootstrap_code_zero(v: MasterBootRecordView) -> bool {
+    let i: u64 = 0u64
+    while i < v.bootstrap_code.len() {
+        if v.bootstrap_code[i] != 0u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Returns `true` if bytes `444..446` equal `0x5A5A` (copy-protected marker).
+@inline(always)
+pub fn MasterBootRecordView.is_copy_protected(v: MasterBootRecordView) -> bool {
+    v.copy_protected == MBR_COPY_PROTECTED
+}
+
+/// Returns `true` if this MBR is a UEFI Protective MBR (UEFI v2.10 Section 5.2.3):
+/// valid `0xAA55` signature, exactly one active slot with `os_type == 0xEE`,
+/// `starting_lba == 1`, `size_in_lba > 0`, and all other 3 slots empty.
+pub fn MasterBootRecordView.is_protective_mbr(v: MasterBootRecordView) -> bool {
+    if v.boot_signature != MBR_BOOT_SIGNATURE {
+        return false
+    }
+    let ee_count: u64 = 0u64
+    let other_count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let p: MbrPartitionRecord = v.partitions[i]
+        if p.os_type == MBR_OS_GPT_PROTECTIVE {
+            if p.starting_lba != 1u32 || p.size_in_lba == 0u32 {
+                return false
+            }
+            ee_count += 1u64
+        } else if p.os_type != MBR_OS_EMPTY {
+            other_count += 1u64
+        }
+        i += 1u64
+    }
+    ee_count == 1u64 && other_count == 0u64
+}
+
+/// Returns `true` if this MBR is a Hybrid MBR (contains a `0xEE` entry plus >= 1 legacy entry).
+pub fn MasterBootRecordView.is_hybrid_mbr(v: MasterBootRecordView) -> bool {
+    if v.boot_signature != MBR_BOOT_SIGNATURE {
+        return false
+    }
+    let ee_count: u64 = 0u64
+    let other_count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let p: MbrPartitionRecord = v.partitions[i]
+        if p.os_type == MBR_OS_GPT_PROTECTIVE {
+            ee_count += 1u64
+        } else if p.os_type != MBR_OS_EMPTY {
+            other_count += 1u64
+        }
+        i += 1u64
+    }
+    ee_count >= 1u64 && other_count >= 1u64
+}
+
+/// Classify this MBR as `Empty`, `Protective`, `Hybrid`, or `Legacy`.
+pub fn MasterBootRecordView.kind(v: MasterBootRecordView) -> MbrKind {
+    if v.is_protective_mbr() {
+        .Protective
+    } else if v.is_hybrid_mbr() {
+        .Hybrid
+    } else if v.active_partition_count() == 0u64 {
+        .Empty
+    } else {
+        .Legacy
+    }
+}
+
+/// Count of non-empty partition records (`os_type != 0x00`) in slots `0..4`.
+pub fn MasterBootRecordView.active_partition_count(v: MasterBootRecordView) -> u64 {
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 4u64 {
+        if !v.partitions[i].is_empty() {
+            count += 1u64
+        }
+        i += 1u64
+    }
+    count
+}
+
+/// Validate boot indicators (`0x00` or `0x80`), LBA bounds against `total_blocks` (when `> 0`),
+/// and non-overlapping LBA ranges among non-empty MBR partitions.
+pub fn MasterBootRecordView.validate_partitions(v: MasterBootRecordView, total_blocks: u64) fails { GptError } {
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let p: MbrPartitionRecord = v.partitions[i]
+        if !p.is_empty() {
+            if p.boot_indicator != MBR_BOOT_INACTIVE && p.boot_indicator != MBR_BOOT_ACTIVE {
+                fail .InvalidMbrPartition { index: i.to_u8() }
+            }
+            let .Some(ri) = p.lba_range() else {
+                fail .InvalidMbrPartition { index: i.to_u8() }
+            }
+            if ri.start == 0u64 {
+                fail .InvalidMbrPartition { index: i.to_u8() }
+            }
+            // Protective MBR may clamp size_in_lba to 0xFFFF_FFFF on disks >= 2^32 sectors.
+            if total_blocks > 0u64 && !p.is_gpt_protective() && ri.end >= total_blocks {
+                fail .InvalidMbrPartition { index: i.to_u8() }
+            }
+            let j: u64 = i + 1u64
+            while j < 4u64 {
+                let q: MbrPartitionRecord = v.partitions[j]
+                if !q.is_empty() {
+                    if q.lba_range() is .Some(rj) {
+                        if LbaRange.overlaps(ri, rj) {
+                            fail .InvalidMbrPartition { index: j.to_u8() }
+                        }
+                    }
+                }
+                j += 1u64
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Owned 512-byte Master Boot Record suitable for construction and zero-alloc serialization.
+@derive(Copy, Eq, Show)
+pub struct MasterBootRecord {
+    pub bootstrap_code: [u8; 440]
+    pub disk_signature: u32
+    pub copy_protected: u16
+    pub partitions: [MbrPartitionRecord; 4]
+    pub boot_signature: u16
+}
+
+/// Create an empty MBR with a valid `0x55 0xAA` boot signature.
+pub fn MasterBootRecord.empty() -> MasterBootRecord {
+    MasterBootRecord {
+        bootstrap_code: [0u8; 440],
+        disk_signature: 0u32,
+        copy_protected: 0u16,
+        partitions: [
+            MbrPartitionRecord.empty(),
+            MbrPartitionRecord.empty(),
+            MbrPartitionRecord.empty(),
+            MbrPartitionRecord.empty(),
+        ],
+        boot_signature: MBR_BOOT_SIGNATURE,
+    }
+}
+
+/// Create a UEFI v2.10 Section 5.2.3 Protective MBR for a disk with `num_blocks` logical blocks.
+/// Bit-identical to `gpt_disk_types::MasterBootRecord::protective_mbr(num_blocks)`.
+pub fn MasterBootRecord.protective(num_blocks: u64) -> MasterBootRecord {
+    let last_lba: u64 = if num_blocks > 0u64 { num_blocks - 1u64 } else { 0u64 }
+    let size_in_lba: u32 = if last_lba > 0xFFFF_FFFFu64 {
+        0xFFFF_FFFFu32
+    } else {
+        last_lba.to_u32()
+    }
+    let end_chs: Chs = Chs.from_lba(last_lba, DiskGeometry.unknown()) ?? Chs.saturated()
+    let prot: MbrPartitionRecord = MbrPartitionRecord {
+        boot_indicator: MBR_BOOT_INACTIVE,
+        start_chs: Chs.protective_start(),
+        os_type: MBR_OS_GPT_PROTECTIVE,
+        end_chs: end_chs,
+        starting_lba: 1u32,
+        size_in_lba: size_in_lba,
+    }
+    MasterBootRecord {
+        bootstrap_code: [0u8; 440],
+        disk_signature: 0u32,
+        copy_protected: 0u16,
+        partitions: [
+            prot,
+            MbrPartitionRecord.empty(),
+            MbrPartitionRecord.empty(),
+            MbrPartitionRecord.empty(),
+        ],
+        boot_signature: MBR_BOOT_SIGNATURE,
+    }
+}
+
+/// Copy a borrowed `MasterBootRecordView` into an owned `MasterBootRecord`.
+pub fn MasterBootRecord.from_view(v: MasterBootRecordView) -> MasterBootRecord {
+    let code: [u8; 440] = [0u8; 440]
+    let n: u64 = if v.bootstrap_code.len() < 440u64 { v.bootstrap_code.len() } else { 440u64 }
+    let i: u64 = 0u64
+    while i < n {
+        code[i] = v.bootstrap_code[i]
+        i += 1u64
+    }
+    MasterBootRecord {
+        bootstrap_code: code,
+        disk_signature: v.disk_signature,
+        copy_protected: v.copy_protected,
+        partitions: v.partitions,
+        boot_signature: v.boot_signature,
+    }
+}
+
+/// Zero-allocation serialization of a 512-byte Master Boot Record into `out[0..512]`.
+/// Returns `512`.
+pub fn write_mbr_into(mbr: MasterBootRecord, mut out: [u8]) -> u64 fails { GptError } {
+    if out.len() < MBR_SIZE {
+        fail .BufferTooSmall { needed: MBR_SIZE, available: out.len() }
+    }
+    let i: u64 = 0u64
+    while i < 440u64 {
+        out[i] = mbr.bootstrap_code[i]
+        i += 1u64
+    }
+    write_u32_le(mut out, 440u64, mbr.disk_signature)
+    write_u16_le(mut out, 444u64, mbr.copy_protected)
+    let p: u64 = 0u64
+    while p < 4u64 {
+        let base: u64 = 446u64 + p * 16u64
+        let rec: MbrPartitionRecord = mbr.partitions[p]
+        out[base] = rec.boot_indicator
+        out[base + 1u64] = rec.start_chs.raw[0]
+        out[base + 2u64] = rec.start_chs.raw[1]
+        out[base + 3u64] = rec.start_chs.raw[2]
+        out[base + 4u64] = rec.os_type
+        out[base + 5u64] = rec.end_chs.raw[0]
+        out[base + 6u64] = rec.end_chs.raw[1]
+        out[base + 7u64] = rec.end_chs.raw[2]
+        write_u32_le(mut out, base + 8u64, rec.starting_lba)
+        write_u32_le(mut out, base + 12u64, rec.size_in_lba)
+        p += 1u64
+    }
+    write_u16_le(mut out, 510u64, mbr.boot_signature)
+    MBR_SIZE
+}
+
+/// Zero-allocation serialization of a Master Boot Record into a full logical block
+/// of size `bs` (512 B or 4096 B), zeroing any trailing bytes `512..bs`.
+pub fn write_mbr_block_into(mbr: MasterBootRecord, bs: BlockSize, mut out: [u8]) -> u64 fails { GptError } {
+    let bsz: u64 = bs.to_u64()
+    if out.len() < bsz {
+        fail .BufferTooSmall { needed: bsz, available: out.len() }
+    }
+    let _ = write_mbr_into(mbr, mut out)?
+    let z: u64 = MBR_SIZE
+    while z < bsz {
+        out[z] = 0u8
+        z += 1u64
+    }
+    bsz
+}

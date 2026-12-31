@@ -1,0 +1,17 @@
+/// Pure Blood zero-allocation binary codec for UEFI GUID Partition Tables (GPT,
+/// UEFI Specification v2.10 Chapter 5) and Legacy/Protective/Hybrid Master Boot
+/// Records (MBR): mixed-endian UEFI `Guid` with RFC 4122 parse/format and 22
+/// well-known Partition Type GUID constants, 512-byte MBR + CHS/LBA geometry,
+/// 512 B and 4096 B sector Primary + Backup GPT Headers with IEEE CRC-32
+/// slicing-by-4 verification and automatic Primary->Backup fallback, UTF-16LE
+/// partition labels (BMP + surrogate pairs), structural overlap/uniqueness
+/// validation, zero-alloc `GptDiskView`/`GptPartitionIter`, and canonical
+/// `GptDiskWriter`/`SliceGptWriter`.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "gpt_mbr"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

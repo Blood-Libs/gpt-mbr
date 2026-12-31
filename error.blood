@@ -1,0 +1,592 @@
+/// Zero-allocation error taxonomy (`GptError`), UEFI GPT & MBR protocol constants,
+/// `BlockSize`, `LbaRange`, checked `u64` arithmetic, little-endian helpers,
+/// compile-time IEEE CRC-32 slicing-by-4 (`0xEDB88320`), and zero-alloc
+/// UTF-16LE <-> UTF-8 transcoding (BMP + surrogate pairs + NUL termination).
+namespace gpt_mbr
+
+/// Standard 512-byte logical block size.
+pub const BLOCK_SIZE_512: u32 = 512u32
+
+/// Standard 4,096-byte (4Kn) logical block size.
+pub const BLOCK_SIZE_4096: u32 = 4096u32
+
+/// Minimum valid logical block size (size of an MBR).
+pub const MIN_BLOCK_SIZE: u32 = 512u32
+
+/// Exact byte length of a Legacy/Protective/Hybrid Master Boot Record.
+pub const MBR_SIZE: u64 = 512u64
+
+/// MBR boot signature (`0xAA55` LE -> bytes `[0x55, 0xAA]` at offset `510..512`).
+pub const MBR_BOOT_SIGNATURE: u16 = 0xAA55u16
+
+/// GPT Header signature `"EFI PART"` as little-endian `u64` (`0x5452415020494645`).
+pub const GPT_SIGNATURE: u64 = 0x5452_4150_2049_4645u64
+
+/// GPT Header revision 1.0 (`0x00010000` LE).
+pub const GPT_REVISION_1_0: u32 = 0x0001_0000u32
+
+/// Minimum (and canonical) byte length of a GPT Header (`92` bytes).
+pub const GPT_HEADER_MIN_SIZE: u32 = 92u32
+
+/// Minimum (and standard) byte length of a GPT Partition Entry (`128` bytes).
+pub const GPT_ENTRY_MIN_SIZE: u32 = 128u32
+
+/// Maximum number of UTF-16LE code units in a GPT Partition Entry name (`36`, `72` bytes).
+pub const GPT_NAME_CODE_UNITS: u64 = 36u64
+
+/// Byte length of the GPT Partition Entry name field (`72` bytes).
+pub const GPT_NAME_BYTES: u64 = 72u64
+
+/// Default number of partition entries in a standard UEFI GPT (`128`).
+pub const GPT_DEFAULT_NUM_ENTRIES: u32 = 128u32
+
+/// Maximum number of partition entries inspected by the zero-alloc pairwise validator
+/// before rejecting malformed huge headers (`65,536` entries = 8 MiB array).
+pub const MAX_PARTITION_ENTRIES: u32 = 65536u32
+
+/// All recoverable parsing, validation, GUID, MBR, GPT, UTF-16LE, and writer errors.
+@derive(Copy, Eq, Show)
+pub enum GptError {
+    /// Input buffer ended before the required byte count was available.
+    Truncated { pub needed: u64, pub available: u64 }
+    /// Caller-provided output buffer was smaller than required.
+    BufferTooSmall { pub needed: u64, pub available: u64 }
+    /// Checked unsigned integer arithmetic overflowed `u64` or format bounds.
+    IntegerOverflow
+    /// Logical block size was `< 512` or incompatible with disk image length.
+    InvalidBlockSize { pub block_size: u32 }
+    /// Disk image length was zero, too small for GPT structures, or not block-aligned.
+    InvalidDiskSize { pub bytes: u64, pub block_size: u32 }
+    /// GUID string had invalid length (expected 36 ASCII bytes).
+    InvalidGuidLength { pub length: u64 }
+    /// GUID string was missing a `'-'` separator at index `pos`.
+    InvalidGuidSeparator { pub pos: u64 }
+    /// GUID string contained a non-hex ASCII byte at index `pos`.
+    InvalidGuidHex { pub pos: u64 }
+    /// Master Boot Record lacked the `0x55 0xAA` boot signature at offset `510..512`.
+    InvalidMbrSignature { pub found: u16 }
+    /// Strict mode required a UEFI Protective MBR (`os_type == 0xEE`, `starting_lba == 1`).
+    MissingProtectiveMbr
+    /// Legacy MBR partition table had invalid boot indicator, out-of-bounds LBA, or overlap.
+    InvalidMbrPartition { pub index: u8 }
+    /// GPT Header lacked the `"EFI PART"` (`0x5452415020494645`) signature.
+    InvalidGptSignature { pub found: u64 }
+    /// GPT Header declared an unsupported revision (expected `0x00010000`).
+    UnsupportedGptRevision { pub revision: u32 }
+    /// GPT Header `header_size` was `< 92` or `> block_size`.
+    InvalidHeaderSize { pub header_size: u32, pub block_size: u32 }
+    /// GPT Header `reserved` field (offset `20..24`) was non-zero.
+    NonZeroHeaderReserved { pub reserved: u32 }
+    /// GPT Header CRC-32 mismatch (over `header_size` bytes with `header_crc32` zeroed).
+    HeaderCrcMismatch { pub expected: u32, pub actual: u32 }
+    /// GPT Header `my_lba` did not match the LBA from which it was read.
+    HeaderMyLbaMismatch { pub expected: u64, pub actual: u64 }
+    /// GPT Header `first_usable_lba > last_usable_lba` or usable range overlaps metadata.
+    InvalidUsableRange { pub first_lba: u64, pub last_lba: u64 }
+    /// GPT Header `size_of_partition_entry` was `< 128`, not a power of 2, or exceeded `block_size`.
+    InvalidPartitionEntrySize { pub entry_size: u32 }
+    /// GPT Header `number_of_partition_entries` was `0` or exceeded `MAX_PARTITION_ENTRIES`.
+    InvalidPartitionEntryCount { pub count: u32 }
+    /// GPT Partition Entry Array extended past disk bounds or overlapped usable/header LBAs.
+    PartitionArrayOutOfBounds { pub start_lba: u64, pub byte_len: u64 }
+    /// GPT Partition Entry Array CRC-32 mismatch.
+    PartitionArrayCrcMismatch { pub expected: u32, pub actual: u32 }
+    /// Primary and Backup GPT Headers disagreed on critical disk geometry or CRC fields.
+    PrimaryBackupMismatch
+    /// Active partition entry had `starting_lba > ending_lba` or fell outside usable LBAs.
+    PartitionOutOfUsableRange { pub index: u32, pub start_lba: u64, pub end_lba: u64 }
+    /// Two active GPT partitions overlapped on disk.
+    OverlappingPartitions { pub first_index: u32, pub second_index: u32 }
+    /// Two active GPT partitions shared the same `unique_guid` (or zero `unique_guid` in strict mode).
+    DuplicateUniqueGuid { pub first_index: u32, pub second_index: u32 }
+    /// UTF-16LE partition name had odd byte length or an unpaired surrogate code unit.
+    InvalidUtf16
+    /// UTF-8 input string was invalid, contained NUL, or exceeded the 36 UTF-16LE code-unit limit.
+    InvalidUtf8Name
+    /// Writer received an invalid configuration, unused entry, full partition table, or invalid index.
+    InvalidWriterInput
+}
+
+// ---------------------------------------------------------------------------
+// BlockSize & LbaRange
+// ---------------------------------------------------------------------------
+
+/// Logical block (sector) size in bytes (at least `512` bytes).
+@derive(Copy, Eq, Show)
+pub struct BlockSize {
+    pub bytes: u32
+}
+
+pub fn BlockSize.bs_512() -> BlockSize {
+    BlockSize { bytes: BLOCK_SIZE_512 }
+}
+
+pub fn BlockSize.bs_4096() -> BlockSize {
+    BlockSize { bytes: BLOCK_SIZE_4096 }
+}
+
+pub fn BlockSize.new(num_bytes: u32) -> BlockSize fails { GptError } {
+    if num_bytes < MIN_BLOCK_SIZE {
+        fail .InvalidBlockSize { block_size: num_bytes }
+    }
+    BlockSize { bytes: num_bytes }
+}
+
+@inline(always)
+pub fn BlockSize.to_u32(bs: BlockSize) -> u32 {
+    bs.bytes
+}
+
+@inline(always)
+pub fn BlockSize.to_u64(bs: BlockSize) -> u64 {
+    bs.bytes.to_u64()
+}
+
+@inline(always)
+pub fn BlockSize.is_multiple(bs: BlockSize, len: u64) -> bool {
+    let b: u64 = bs.bytes.to_u64()
+    b != 0u64 && (len % b) == 0u64
+}
+
+/// Inclusive range of logical block addresses `[start..=end]`.
+@derive(Copy, Eq, Show)
+pub struct LbaRange {
+    pub start: u64
+    pub end: u64
+}
+
+pub fn LbaRange.new(start: u64, end: u64) -> Option<LbaRange> {
+    if end >= start {
+        .Some(LbaRange { start: start, end: end })
+    } else {
+        .None
+    }
+}
+
+/// Number of logical blocks covered by this inclusive range (`end - start + 1`).
+pub fn LbaRange.num_blocks(r: LbaRange) -> u64 fails { GptError } {
+    if r.end < r.start {
+        fail .IntegerOverflow
+    }
+    checked_add_u64(r.end - r.start, 1u64)?
+}
+
+/// Number of bytes covered by this inclusive range for the given block size.
+pub fn LbaRange.num_bytes(r: LbaRange, bs: BlockSize) -> u64 fails { GptError } {
+    let blocks: u64 = r.num_blocks()?
+    checked_mul_u64(blocks, bs.to_u64())?
+}
+
+/// Byte start offset (`start * block_size`).
+pub fn LbaRange.start_byte(r: LbaRange, bs: BlockSize) -> u64 fails { GptError } {
+    checked_mul_u64(r.start, bs.to_u64())?
+}
+
+/// Exclusive byte end offset (`(end + 1) * block_size`).
+pub fn LbaRange.end_byte_exclusive(r: LbaRange, bs: BlockSize) -> u64 fails { GptError } {
+    let end_excl: u64 = checked_add_u64(r.end, 1u64)?
+    checked_mul_u64(end_excl, bs.to_u64())?
+}
+
+/// Returns `true` if two inclusive LBA ranges overlap.
+@inline(always)
+pub fn LbaRange.overlaps(a: LbaRange, b: LbaRange) -> bool {
+    a.start <= b.end && b.start <= a.end
+}
+
+// ---------------------------------------------------------------------------
+// Checked Arithmetic & Little-Endian Helpers
+// ---------------------------------------------------------------------------
+
+@inline(always)
+pub fn checked_add_u64(a: u64, b: u64) -> u64 fails { GptError } {
+    if b > std.u64.MAX - a {
+        fail .IntegerOverflow
+    }
+    a + b
+}
+
+@inline(always)
+pub fn checked_mul_u64(a: u64, b: u64) -> u64 fails { GptError } {
+    if a == 0u64 || b == 0u64 {
+        return 0u64
+    }
+    if a > std.u64.MAX / b {
+        fail .IntegerOverflow
+    }
+    a * b
+}
+
+/// Ceiling division `ceil(n / d)` for positive `d`, overflow-safe for all `u64`.
+@inline(always)
+pub fn div_ceil_u64(n: u64, d: u64) -> u64 {
+    if n == 0u64 {
+        return 0u64
+    }
+    ((n - 1u64) / d) + 1u64
+}
+
+@inline(always)
+pub fn is_power_of_two_u32(v: u32) -> bool {
+    v != 0u32 && (v & (v - 1u32)) == 0u32
+}
+
+@inline(always)
+pub fn read_u16_le(buf: [u8], off: u64) -> u16 {
+    std.bytes.load_u16_le(buf, off)
+}
+
+@inline(always)
+pub fn read_u32_le(buf: [u8], off: u64) -> u32 {
+    std.bytes.load_u32_le(buf, off)
+}
+
+@inline(always)
+pub fn read_u64_le(buf: [u8], off: u64) -> u64 {
+    std.bytes.load_u64_le(buf, off)
+}
+
+@inline(always)
+pub fn write_u16_le(mut out: [u8], off: u64, v: u16) {
+    out[off] = (v & 0xFFu16).to_u8()
+    out[off + 1u64] = (v >> 8u16).to_u8()
+}
+
+@inline(always)
+pub fn write_u32_le(mut out: [u8], off: u64, v: u32) {
+    out[off] = (v & 0xFFu32).to_u8()
+    out[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    out[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    out[off + 3u64] = (v >> 24u32).to_u8()
+}
+
+@inline(always)
+pub fn write_u64_le(mut out: [u8], off: u64, v: u64) {
+    out[off] = (v & 0xFFu64).to_u8()
+    out[off + 1u64] = ((v >> 8u64) & 0xFFu64).to_u8()
+    out[off + 2u64] = ((v >> 16u64) & 0xFFu64).to_u8()
+    out[off + 3u64] = ((v >> 24u64) & 0xFFu64).to_u8()
+    out[off + 4u64] = ((v >> 32u64) & 0xFFu64).to_u8()
+    out[off + 5u64] = ((v >> 40u64) & 0xFFu64).to_u8()
+    out[off + 6u64] = ((v >> 48u64) & 0xFFu64).to_u8()
+    out[off + 7u64] = (v >> 56u64).to_u8()
+}
+
+/// Zero-allocation byte slice equality check.
+pub fn slice_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// IEEE CRC-32 (ISO-HDLC / UEFI, polynomial 0xEDB88320) — Slicing-by-4
+// ---------------------------------------------------------------------------
+
+/// Precomputed 4-table (4 KiB) slicing-by-4 IEEE CRC-32 lookup tables.
+priv const CRC32_SLICING4: [[u32; 256]; 4] = make_crc32_slicing4()
+
+@overflow(wrap)
+priv fn make_crc32_slicing4() -> [[u32; 256]; 4] {
+    let tables: [[u32; 256]; 4] = [[0u32; 256]; 4]
+    let t0: [u32; 256] = [0u32; 256]
+    let n: u64 = 0u64
+    while n < 256u64 {
+        let c: u32 = n.to_u32()
+        let b: u64 = 0u64
+        while b < 8u64 {
+            c = if (c & 1u32) != 0u32 { (c >> 1u32) ^ 0xEDB8_8320u32 } else { c >> 1u32 }
+            b += 1u64
+        }
+        t0[n] = c
+        n += 1u64
+    }
+    tables[0] = t0
+    let k: u64 = 1u64
+    while k < 4u64 {
+        let prev: [u32; 256] = tables[k - 1u64]
+        let row: [u32; 256] = [0u32; 256]
+        let idx: u64 = 0u64
+        while idx < 256u64 {
+            let v: u32 = prev[idx]
+            row[idx] = (v >> 8u32) ^ t0[(v & 0xFFu32).to_u64()]
+            idx += 1u64
+        }
+        tables[k] = row
+        k += 1u64
+    }
+    tables
+}
+
+/// Incremental IEEE CRC-32 (ISO-HDLC / UEFI) using pure-Blood slicing-by-4.
+/// Processes 4 bytes per iteration with 4 KiB of compile-time tables (`CRC32_SLICING4`).
+@overflow(wrap)
+pub fn crc32_slicing4_update(crc: u32, data: [u8]) -> u32 {
+    let c: u32 = crc ^ 0xFFFF_FFFFu32
+    let n: u64 = data.len()
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let w: u32 = std.bytes.load_u32_le(data, i) ^ c
+        c = (CRC32_SLICING4[3][(w & 0xFFu32).to_u64()]
+            ^ CRC32_SLICING4[2][((w >> 8u32) & 0xFFu32).to_u64()])
+            ^ (CRC32_SLICING4[1][((w >> 16u32) & 0xFFu32).to_u64()]
+                ^ CRC32_SLICING4[0][(w >> 24u32).to_u64()])
+        i += 4u64
+    }
+    while i < n {
+        c = CRC32_SLICING4[0][((c ^ data[i].to_u32()) & 0xFFu32).to_u64()] ^ (c >> 8u32)
+        i += 1u64
+    }
+    c ^ 0xFFFF_FFFFu32
+}
+
+/// One-shot IEEE CRC-32 using pure-Blood slicing-by-4 (`crc32_slicing4("123456789") == 0xCBF43926`).
+@inline
+pub fn crc32_slicing4(data: [u8]) -> u32 {
+    crc32_slicing4_update(0u32, data)
+}
+
+/// Incremental IEEE CRC-32 (ISO-HDLC / UEFI) used by GPT header and array verification:
+/// uses compact 4 KiB slicing-by-4 on `wasm32` and hardware-accelerated `std.hash.crc32_from`
+/// on native targets (bit-identical results across all targets).
+@inline
+pub fn crc32_ieee_update(crc: u32, data: [u8]) -> u32 {
+    if std.os.target() is .Wasm {
+        crc32_slicing4_update(crc, data)
+    } else {
+        std.hash.crc32_from(crc, data)
+    }
+}
+
+/// One-shot IEEE CRC-32 (ISO-HDLC / UEFI).
+@inline
+pub fn crc32_ieee(data: [u8]) -> u32 {
+    crc32_ieee_update(0u32, data)
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc UTF-16LE <-> UTF-8 Codecs (NUL-terminated, BMP + Surrogate Pairs)
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn push_utf8_cp(cp: u32, mut dst: [u8], pos: u64) -> u64 fails { GptError } {
+    if cp <= 0x7Fu32 {
+        if pos + 1u64 > dst.len() {
+            fail .BufferTooSmall { needed: pos + 1u64, available: dst.len() }
+        }
+        dst[pos] = cp.to_u8()
+        pos + 1u64
+    } else if cp <= 0x7FFu32 {
+        if pos + 2u64 > dst.len() {
+            fail .BufferTooSmall { needed: pos + 2u64, available: dst.len() }
+        }
+        dst[pos] = (0xC0u32 | (cp >> 6u32)).to_u8()
+        dst[pos + 1u64] = (0x80u32 | (cp & 0x3Fu32)).to_u8()
+        pos + 2u64
+    } else if cp <= 0xFFFFu32 {
+        if pos + 3u64 > dst.len() {
+            fail .BufferTooSmall { needed: pos + 3u64, available: dst.len() }
+        }
+        dst[pos] = (0xE0u32 | (cp >> 12u32)).to_u8()
+        dst[pos + 1u64] = (0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8()
+        dst[pos + 2u64] = (0x80u32 | (cp & 0x3Fu32)).to_u8()
+        pos + 3u64
+    } else {
+        if pos + 4u64 > dst.len() {
+            fail .BufferTooSmall { needed: pos + 4u64, available: dst.len() }
+        }
+        dst[pos] = (0xF0u32 | (cp >> 18u32)).to_u8()
+        dst[pos + 1u64] = (0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8()
+        dst[pos + 2u64] = (0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8()
+        dst[pos + 3u64] = (0x80u32 | (cp & 0x3Fu32)).to_u8()
+        pos + 4u64
+    }
+}
+
+/// Decodes a NUL-terminated UTF-16LE byte slice (BMP + surrogate pairs) into `dst` as UTF-8
+/// with zero heap allocations. Stops at the first `0x0000` code unit or end of `src`.
+/// Fails with `GptError.InvalidUtf16` on odd byte lengths or unpaired surrogates.
+pub fn utf16le_nul_to_utf8_into(src: [u8], mut dst: [u8]) -> u64 fails { GptError } {
+    if (src.len() & 1u64) != 0u64 {
+        fail .InvalidUtf16
+    }
+    let i: u64 = 0u64
+    let out_pos: u64 = 0u64
+    while i < src.len() {
+        let u: u16 = read_u16_le(src, i)
+        if u == 0u16 {
+            break
+        }
+        i += 2u64
+        if u >= 0xD800u16 && u <= 0xDBFFu16 {
+            if i + 2u64 > src.len() {
+                fail .InvalidUtf16
+            }
+            let lo: u16 = read_u16_le(src, i)
+            if lo < 0xDC00u16 || lo > 0xDFFFu16 {
+                fail .InvalidUtf16
+            }
+            i += 2u64
+            let cp: u32 = 0x10000u32
+                + (((u - 0xD800u16).to_u32() << 10u32) | (lo - 0xDC00u16).to_u32())
+            out_pos = push_utf8_cp(cp, mut dst, out_pos)?
+        } else if u >= 0xDC00u16 && u <= 0xDFFFu16 {
+            fail .InvalidUtf16
+        } else {
+            out_pos = push_utf8_cp(u.to_u32(), mut dst, out_pos)?
+        }
+    }
+    out_pos
+}
+
+/// Lossy zero-alloc UTF-16LE NUL-terminated decoder into `dst` as UTF-8.
+/// Decodes valid surrogate pairs to supplementary Unicode scalar values and replaces
+/// any unpaired surrogate with `U+FFFD` (`0xEF 0xBF 0xBD`).
+pub fn utf16le_nul_to_utf8_lossy_into(src: [u8], mut dst: [u8]) -> u64 fails { GptError } {
+    let limit: u64 = src.len() & 0xFFFF_FFFF_FFFF_FFFEu64
+    let i: u64 = 0u64
+    let out_pos: u64 = 0u64
+    while i < limit {
+        let u: u16 = read_u16_le(src, i)
+        if u == 0u16 {
+            break
+        }
+        i += 2u64
+        if u >= 0xD800u16 && u <= 0xDBFFu16 {
+            if i + 2u64 <= limit {
+                let lo: u16 = read_u16_le(src, i)
+                if lo >= 0xDC00u16 && lo <= 0xDFFFu16 {
+                    i += 2u64
+                    let cp: u32 = 0x10000u32
+                        + (((u - 0xD800u16).to_u32() << 10u32) | (lo - 0xDC00u16).to_u32())
+                    out_pos = push_utf8_cp(cp, mut dst, out_pos)?
+                } else {
+                    out_pos = push_utf8_cp(0xFFFDu32, mut dst, out_pos)?
+                }
+            } else {
+                out_pos = push_utf8_cp(0xFFFDu32, mut dst, out_pos)?
+            }
+        } else if u >= 0xDC00u16 && u <= 0xDFFFu16 {
+            out_pos = push_utf8_cp(0xFFFDu32, mut dst, out_pos)?
+        } else {
+            out_pos = push_utf8_cp(u.to_u32(), mut dst, out_pos)?
+        }
+    }
+    out_pos
+}
+
+/// Encodes a valid UTF-8 byte slice into a fixed-length UTF-16LE buffer `dst`,
+/// supporting BMP characters and UTF-16 surrogate pairs, and NUL-padding all remaining bytes.
+/// Rejects embedded NUL bytes, malformed UTF-8, and strings whose UTF-16LE encoding
+/// exceeds the available code-unit capacity (reserving 1 trailing NUL unit when `require_nul` is true).
+/// Returns the number of UTF-16LE code units written (excluding NUL padding).
+pub fn utf8_to_utf16le_into(src: [u8], mut dst: [u8], require_nul: bool) -> u64 fails { GptError } {
+    if (dst.len() & 1u64) != 0u64 {
+        fail .BufferTooSmall { needed: dst.len() + 1u64, available: dst.len() }
+    }
+    let total_units: u64 = dst.len() / 2u64
+    let max_units: u64 = if require_nul {
+        if total_units == 0u64 {
+            fail .BufferTooSmall { needed: 2u64, available: 0u64 }
+        }
+        total_units - 1u64
+    } else {
+        total_units
+    }
+
+    let i: u64 = 0u64
+    let units: u64 = 0u64
+    let n: u64 = src.len()
+    while i < n {
+        let b0: u8 = src[i]
+        let cp: u32 = 0u32
+        if b0 == 0u8 {
+            fail .InvalidUtf8Name
+        } else if b0 < 0x80u8 {
+            cp = b0.to_u32()
+            i += 1u64
+        } else if (b0 & 0xE0u8) == 0xC0u8 {
+            if i + 2u64 > n {
+                fail .InvalidUtf8Name
+            }
+            let b1: u8 = src[i + 1u64]
+            if (b1 & 0xC0u8) != 0x80u8 {
+                fail .InvalidUtf8Name
+            }
+            cp = ((b0 & 0x1Fu8).to_u32() << 6u32) | (b1 & 0x3Fu8).to_u32()
+            if cp < 0x80u32 {
+                fail .InvalidUtf8Name
+            }
+            i += 2u64
+        } else if (b0 & 0xF0u8) == 0xE0u8 {
+            if i + 3u64 > n {
+                fail .InvalidUtf8Name
+            }
+            let b1: u8 = src[i + 1u64]
+            let b2: u8 = src[i + 2u64]
+            if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 {
+                fail .InvalidUtf8Name
+            }
+            cp = ((b0 & 0x0Fu8).to_u32() << 12u32)
+                | ((b1 & 0x3Fu8).to_u32() << 6u32)
+                | (b2 & 0x3Fu8).to_u32()
+            if cp < 0x800u32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) {
+                fail .InvalidUtf8Name
+            }
+            i += 3u64
+        } else if (b0 & 0xF8u8) == 0xF0u8 {
+            if i + 4u64 > n {
+                fail .InvalidUtf8Name
+            }
+            let b1: u8 = src[i + 1u64]
+            let b2: u8 = src[i + 2u64]
+            let b3: u8 = src[i + 3u64]
+            if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 || (b3 & 0xC0u8) != 0x80u8 {
+                fail .InvalidUtf8Name
+            }
+            cp = ((b0 & 0x07u8).to_u32() << 18u32)
+                | ((b1 & 0x3Fu8).to_u32() << 12u32)
+                | ((b2 & 0x3Fu8).to_u32() << 6u32)
+                | (b3 & 0x3Fu8).to_u32()
+            if cp < 0x10000u32 || cp > 0x10_FFFFu32 {
+                fail .InvalidUtf8Name
+            }
+            i += 4u64
+        } else {
+            fail .InvalidUtf8Name
+        }
+
+        if cp <= 0xFFFFu32 {
+            if units + 1u64 > max_units {
+                fail .InvalidUtf8Name
+            }
+            write_u16_le(mut dst, units * 2u64, cp.to_u16())
+            units += 1u64
+        } else {
+            if units + 2u64 > max_units {
+                fail .InvalidUtf8Name
+            }
+            let adj: u32 = cp - 0x10000u32
+            let hi: u16 = (0xD800u32 + (adj >> 10u32)).to_u16()
+            let lo: u16 = (0xDC00u32 + (adj & 0x3FFu32)).to_u16()
+            write_u16_le(mut dst, units * 2u64, hi)
+            write_u16_le(mut dst, (units + 1u64) * 2u64, lo)
+            units += 2u64
+        }
+    }
+
+    let z: u64 = units * 2u64
+    while z < dst.len() {
+        dst[z] = 0u8
+        z += 1u64
+    }
+    units
+}

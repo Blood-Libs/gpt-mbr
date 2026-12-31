@@ -1,0 +1,483 @@
+/// UEFI mixed-endian 128-bit `Guid` (UEFI Specification v2.10 Appendix A & RFC 4122),
+/// zero-allocation canonical string parsing and formatting
+/// (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`), and all 22 well-known GPT Partition Type GUIDs.
+namespace gpt_mbr
+
+/// Length of a canonical hyphenated GUID ASCII string (`36` bytes).
+pub const GUID_STR_LEN: u64 = 36u64
+
+/// RFC 4122 GUID variant classification.
+@derive(Copy, Eq, Show)
+pub enum GuidVariant {
+    ReservedNcs
+    Rfc4122
+    ReservedMicrosoft
+    ReservedFuture
+}
+
+/// 16-byte UEFI Globally Unique Identifier stored in mixed-endian wire layout:
+/// - `bytes[0..4]`: `time_low` (`u32` LE)
+/// - `bytes[4..6]`: `time_mid` (`u16` LE)
+/// - `bytes[6..8]`: `time_high_and_version` (`u16` LE)
+/// - `bytes[8]`: `clock_seq_high_and_reserved` (BE)
+/// - `bytes[9]`: `clock_seq_low` (BE)
+/// - `bytes[10..16]`: `node` (`[u8; 6]` BE)
+@derive(Copy, Eq, Show)
+pub struct Guid {
+    pub bytes: [u8; 16]
+}
+
+/// All-zero GUID (`00000000-0000-0000-0000-000000000000`).
+pub const GUID_ZERO: Guid = Guid { bytes: [0u8; 16] }
+
+/// Construct a `Guid` directly from its 16 UEFI mixed-endian wire bytes.
+@inline(always)
+pub fn Guid.from_bytes(raw: [u8; 16]) -> Guid {
+    Guid { bytes: raw }
+}
+
+/// Read a 16-byte mixed-endian `Guid` from a byte slice at offset `0..16`.
+pub fn Guid.from_slice(buf: [u8]) -> Guid fails { GptError } {
+    if buf.len() < 16u64 {
+        fail .Truncated { needed: 16u64, available: buf.len() }
+    }
+    Guid {
+        bytes: [
+            buf[0], buf[1], buf[2], buf[3],
+            buf[4], buf[5], buf[6], buf[7],
+            buf[8], buf[9], buf[10], buf[11],
+            buf[12], buf[13], buf[14], buf[15],
+        ]
+    }
+}
+
+/// Construct a `Guid` from RFC 4122 logical fields, storing `time_low`, `time_mid`,
+/// and `time_high_and_version` in little-endian wire order and the remaining 8 bytes big-endian.
+pub fn Guid.from_fields(
+    time_low: u32,
+    time_mid: u16,
+    time_high_and_version: u16,
+    clock_seq_hi: u8,
+    clock_seq_lo: u8,
+    node: [u8; 6],
+) -> Guid {
+    Guid {
+        bytes: [
+            (time_low & 0xFFu32).to_u8(),
+            ((time_low >> 8u32) & 0xFFu32).to_u8(),
+            ((time_low >> 16u32) & 0xFFu32).to_u8(),
+            (time_low >> 24u32).to_u8(),
+            (time_mid & 0xFFu16).to_u8(),
+            (time_mid >> 8u16).to_u8(),
+            (time_high_and_version & 0xFFu16).to_u8(),
+            (time_high_and_version >> 8u16).to_u8(),
+            clock_seq_hi,
+            clock_seq_lo,
+            node[0], node[1], node[2], node[3], node[4], node[5],
+        ]
+    }
+}
+
+/// Create a version-4 RFC 4122 `Guid` from 16 caller-provided random bytes.
+pub fn Guid.from_random_bytes(random_bytes: [u8; 16]) -> Guid {
+    let b: [u8; 16] = random_bytes
+    b[8] = (b[8] & 0x3Fu8) | 0x80u8
+    b[7] = (b[7] & 0x0Fu8) | 0x40u8
+    Guid { bytes: b }
+}
+
+/// Return the 16 UEFI mixed-endian wire bytes.
+@inline(always)
+pub fn Guid.to_bytes(g: Guid) -> [u8; 16] {
+    g.bytes
+}
+
+/// Write the 16 UEFI mixed-endian wire bytes into `out[0..16]`.
+pub fn Guid.write_into(g: Guid, mut out: [u8]) -> u64 fails { GptError } {
+    if out.len() < 16u64 {
+        fail .BufferTooSmall { needed: 16u64, available: out.len() }
+    }
+    let i: u64 = 0u64
+    while i < 16u64 {
+        out[i] = g.bytes[i]
+        i += 1u64
+    }
+    16u64
+}
+
+/// Returns `true` if all 16 bytes are zero (`GUID_ZERO` / `PARTITION_TYPE_UNUSED`).
+@inline(always)
+pub fn Guid.is_zero(g: Guid) -> bool {
+    let acc: u8 = g.bytes[0] | g.bytes[1] | g.bytes[2] | g.bytes[3]
+        | g.bytes[4] | g.bytes[5] | g.bytes[6] | g.bytes[7]
+        | g.bytes[8] | g.bytes[9] | g.bytes[10] | g.bytes[11]
+        | g.bytes[12] | g.bytes[13] | g.bytes[14] | g.bytes[15]
+    acc == 0u8
+}
+
+/// Logical `time_low` field (`u32`, decoded from LE bytes `0..4`).
+@inline(always)
+pub fn Guid.time_low(g: Guid) -> u32 {
+    g.bytes[0].to_u32()
+        | (g.bytes[1].to_u32() << 8u32)
+        | (g.bytes[2].to_u32() << 16u32)
+        | (g.bytes[3].to_u32() << 24u32)
+}
+
+/// Logical `time_mid` field (`u16`, decoded from LE bytes `4..6`).
+@inline(always)
+pub fn Guid.time_mid(g: Guid) -> u16 {
+    g.bytes[4].to_u16() | (g.bytes[5].to_u16() << 8u16)
+}
+
+/// Logical `time_high_and_version` field (`u16`, decoded from LE bytes `6..8`).
+@inline(always)
+pub fn Guid.time_high_and_version(g: Guid) -> u16 {
+    g.bytes[6].to_u16() | (g.bytes[7].to_u16() << 8u16)
+}
+
+/// `clock_seq_high_and_reserved` byte (`bytes[8]`).
+@inline(always)
+pub fn Guid.clock_seq_hi(g: Guid) -> u8 {
+    g.bytes[8]
+}
+
+/// `clock_seq_low` byte (`bytes[9]`).
+@inline(always)
+pub fn Guid.clock_seq_lo(g: Guid) -> u8 {
+    g.bytes[9]
+}
+
+/// 6-byte node identifier (`bytes[10..16]`).
+@inline(always)
+pub fn Guid.node(g: Guid) -> [u8; 6] {
+    [g.bytes[10], g.bytes[11], g.bytes[12], g.bytes[13], g.bytes[14], g.bytes[15]]
+}
+
+/// RFC 4122 version nibble (upper 4 bits of `time_high_and_version`).
+@inline(always)
+pub fn Guid.version(g: Guid) -> u8 {
+    (g.bytes[7] & 0xF0u8) >> 4u8
+}
+
+/// RFC 4122 variant derived from the top 3 bits of `clock_seq_high_and_reserved`.
+pub fn Guid.variant(g: Guid) -> GuidVariant {
+    let bits: u8 = (g.bytes[8] & 0xE0u8) >> 5u8
+    if (bits & 0x04u8) == 0u8 {
+        .ReservedNcs
+    } else if (bits & 0x02u8) == 0u8 {
+        .Rfc4122
+    } else if (bits & 0x01u8) == 0u8 {
+        .ReservedMicrosoft
+    } else {
+        .ReservedFuture
+    }
+}
+
+@inline(always)
+priv fn hex_val(b: u8) -> u8 {
+    if b >= 0x30u8 && b <= 0x39u8 {
+        b - 0x30u8
+    } else if b >= 0x61u8 && b <= 0x66u8 {
+        (b - 0x61u8) + 10u8
+    } else if b >= 0x41u8 && b <= 0x46u8 {
+        (b - 0x41u8) + 10u8
+    } else {
+        0xFFu8
+    }
+}
+
+@inline(always)
+priv fn parse_hex_byte(s: [u8], pos: u64) -> u8 fails { GptError } {
+    let hi: u8 = hex_val(s[pos])
+    if hi == 0xFFu8 {
+        fail .InvalidGuidHex { pos: pos }
+    }
+    let lo: u8 = hex_val(s[pos + 1u64])
+    if lo == 0xFFu8 {
+        fail .InvalidGuidHex { pos: pos + 1u64 }
+    }
+    (hi << 4u8) | lo
+}
+
+@inline(always)
+priv fn nibble_hex_lower(n: u8) -> u8 {
+    if n < 10u8 { 0x30u8 + n } else { 0x61u8 + (n - 10u8) }
+}
+
+@inline(always)
+priv fn put_hex_byte(mut out: [u8], pos: u64, b: u8) {
+    out[pos] = nibble_hex_lower(b >> 4u8)
+    out[pos + 1u64] = nibble_hex_lower(b & 0x0Fu8)
+}
+
+/// Zero-allocation parser for canonical RFC 4122 ASCII GUID bytes
+/// (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`, case-insensitive hex).
+/// Converts the first three groups into UEFI little-endian byte order.
+pub fn Guid.parse_bytes(s: [u8]) -> Guid fails { GptError } {
+    if s.len() != GUID_STR_LEN {
+        fail .InvalidGuidLength { length: s.len() }
+    }
+    if s[8] != 0x2Du8 { fail .InvalidGuidSeparator { pos: 8u64 } }
+    if s[13] != 0x2Du8 { fail .InvalidGuidSeparator { pos: 13u64 } }
+    if s[18] != 0x2Du8 { fail .InvalidGuidSeparator { pos: 18u64 } }
+    if s[23] != 0x2Du8 { fail .InvalidGuidSeparator { pos: 23u64 } }
+
+    let b0: u8 = parse_hex_byte(s, 6u64)?
+    let b1: u8 = parse_hex_byte(s, 4u64)?
+    let b2: u8 = parse_hex_byte(s, 2u64)?
+    let b3: u8 = parse_hex_byte(s, 0u64)?
+    let b4: u8 = parse_hex_byte(s, 11u64)?
+    let b5: u8 = parse_hex_byte(s, 9u64)?
+    let b6: u8 = parse_hex_byte(s, 16u64)?
+    let b7: u8 = parse_hex_byte(s, 14u64)?
+    let b8: u8 = parse_hex_byte(s, 19u64)?
+    let b9: u8 = parse_hex_byte(s, 21u64)?
+    let b10: u8 = parse_hex_byte(s, 24u64)?
+    let b11: u8 = parse_hex_byte(s, 26u64)?
+    let b12: u8 = parse_hex_byte(s, 28u64)?
+    let b13: u8 = parse_hex_byte(s, 30u64)?
+    let b14: u8 = parse_hex_byte(s, 32u64)?
+    let b15: u8 = parse_hex_byte(s, 34u64)?
+
+    Guid {
+        bytes: [b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15]
+    }
+}
+
+/// Parse a canonical RFC 4122 GUID string (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`).
+pub fn Guid.parse(s: str) -> Guid fails { GptError } {
+    if s.len() != GUID_STR_LEN {
+        fail .InvalidGuidLength { length: s.len() }
+    }
+    let buf: [u8; 36] = [0u8; 36]
+    let i: u64 = 0u64
+    while i < GUID_STR_LEN {
+        buf[i] = s.byte(i)
+        i += 1u64
+    }
+    Guid.parse_bytes(buf)?
+}
+
+/// Zero-allocation canonical lowercase RFC 4122 formatting into `out[0..36]`.
+/// Returns `36`.
+pub fn Guid.format_into(g: Guid, mut out: [u8]) -> u64 fails { GptError } {
+    if out.len() < GUID_STR_LEN {
+        fail .BufferTooSmall { needed: GUID_STR_LEN, available: out.len() }
+    }
+    let b: [u8; 16] = g.bytes
+    put_hex_byte(mut out, 0u64, b[3])
+    put_hex_byte(mut out, 2u64, b[2])
+    put_hex_byte(mut out, 4u64, b[1])
+    put_hex_byte(mut out, 6u64, b[0])
+    out[8] = 0x2Du8
+    put_hex_byte(mut out, 9u64, b[5])
+    put_hex_byte(mut out, 11u64, b[4])
+    out[13] = 0x2Du8
+    put_hex_byte(mut out, 14u64, b[7])
+    put_hex_byte(mut out, 16u64, b[6])
+    out[18] = 0x2Du8
+    put_hex_byte(mut out, 19u64, b[8])
+    put_hex_byte(mut out, 21u64, b[9])
+    out[23] = 0x2Du8
+    put_hex_byte(mut out, 24u64, b[10])
+    put_hex_byte(mut out, 26u64, b[11])
+    put_hex_byte(mut out, 28u64, b[12])
+    put_hex_byte(mut out, 30u64, b[13])
+    put_hex_byte(mut out, 32u64, b[14])
+    put_hex_byte(mut out, 34u64, b[15])
+    GUID_STR_LEN
+}
+
+/// Zero-allocation lowercase RFC 4122 ASCII array (`[u8; 36]`).
+pub fn Guid.to_ascii_lower(g: Guid) -> [u8; 36] {
+    let out: [u8; 36] = [0u8; 36]
+    let b: [u8; 16] = g.bytes
+    put_hex_byte(mut out, 0u64, b[3])
+    put_hex_byte(mut out, 2u64, b[2])
+    put_hex_byte(mut out, 4u64, b[1])
+    put_hex_byte(mut out, 6u64, b[0])
+    out[8] = 0x2Du8
+    put_hex_byte(mut out, 9u64, b[5])
+    put_hex_byte(mut out, 11u64, b[4])
+    out[13] = 0x2Du8
+    put_hex_byte(mut out, 14u64, b[7])
+    put_hex_byte(mut out, 16u64, b[6])
+    out[18] = 0x2Du8
+    put_hex_byte(mut out, 19u64, b[8])
+    put_hex_byte(mut out, 21u64, b[9])
+    out[23] = 0x2Du8
+    put_hex_byte(mut out, 24u64, b[10])
+    put_hex_byte(mut out, 26u64, b[11])
+    put_hex_byte(mut out, 28u64, b[12])
+    put_hex_byte(mut out, 30u64, b[13])
+    put_hex_byte(mut out, 32u64, b[14])
+    put_hex_byte(mut out, 34u64, b[15])
+    out
+}
+
+/// Format this `Guid` as an owned lowercase RFC 4122 `str`.
+pub fn Guid.to_str(g: Guid) -> str {
+    let ascii: [u8; 36] = g.to_ascii_lower()
+    std.text.from_utf8_slice(ascii) catch { std.Malformed => "00000000-0000-0000-0000-000000000000" }
+}
+
+// ---------------------------------------------------------------------------
+// Well-Known GPT Partition Type GUIDs (UEFI v2.10 Table 5-7 & Industry Specs)
+// ---------------------------------------------------------------------------
+
+/// Unused partition entry (`00000000-0000-0000-0000-000000000000`).
+pub const UNUSED: Guid = GUID_ZERO
+
+/// EFI System Partition — UEFI Table 5-7 (`c12a7328-f81f-11d2-ba4b-00a0c93ec93b`).
+pub const EFI_SYSTEM: Guid = Guid.from_fields(
+    0xC12A_7328u32, 0xF81Fu16, 0x11D2u16, 0xBAu8, 0x4Bu8,
+    [0x00u8, 0xA0u8, 0xC9u8, 0x3Eu8, 0xC9u8, 0x3Bu8],
+)
+
+/// Partition containing a legacy MBR — UEFI Table 5-7 (`024dee41-33e7-11d3-9d69-0008c781f39f`).
+pub const LEGACY_MBR: Guid = Guid.from_fields(
+    0x024D_EE41u32, 0x33E7u16, 0x11D3u16, 0x9Du8, 0x69u8,
+    [0x00u8, 0x08u8, 0xC7u8, 0x81u8, 0xF3u8, 0x9Fu8],
+)
+
+/// BIOS boot partition / GRUB (`21686148-6449-6e6f-744e-656564454649`).
+pub const BIOS_BOOT: Guid = Guid.from_fields(
+    0x2168_6148u32, 0x6449u16, 0x6E6Fu16, 0x74u8, 0x4Eu8,
+    [0x65u8, 0x65u8, 0x64u8, 0x45u8, 0x46u8, 0x49u8],
+)
+
+/// Microsoft Reserved Partition (MSR) (`e3c9e316-0b5c-4db8-817d-f92df00215ae`).
+pub const MICROSOFT_RESERVED: Guid = Guid.from_fields(
+    0xE3C9_E316u32, 0x0B5Cu16, 0x4DB8u16, 0x81u8, 0x7Du8,
+    [0xF9u8, 0x2Du8, 0xF0u8, 0x02u8, 0x15u8, 0xAEu8],
+)
+
+/// Microsoft Basic Data Partition (`ebd0a0a2-b9e5-4433-87c0-68b6b72699c7`).
+pub const MICROSOFT_BASIC_DATA: Guid = Guid.from_fields(
+    0xEBD0_A0A2u32, 0xB9E5u16, 0x4433u16, 0x87u8, 0xC0u8,
+    [0x68u8, 0xB6u8, 0xB7u8, 0x26u8, 0x99u8, 0xC7u8],
+)
+
+/// Microsoft Logical Disk Manager (LDM) metadata (`5808c8aa-7e8f-42e0-85d2-e1e90434cfb3`).
+pub const MICROSOFT_LDM_METADATA: Guid = Guid.from_fields(
+    0x5808_C8AAu32, 0x7E8Fu16, 0x42E0u16, 0x85u8, 0xD2u8,
+    [0xE1u8, 0xE9u8, 0x04u8, 0x34u8, 0xCFu8, 0xB3u8],
+)
+
+/// Microsoft Logical Disk Manager (LDM) data (`af9b60a0-1431-4f62-bc68-3311714a69ad`).
+pub const MICROSOFT_LDM_DATA: Guid = Guid.from_fields(
+    0xAF9B_60A0u32, 0x1431u16, 0x4F62u16, 0xBCu8, 0x68u8,
+    [0x33u8, 0x11u8, 0x71u8, 0x4Au8, 0x69u8, 0xADu8],
+)
+
+/// Windows Recovery Environment (`de94bba4-06d1-4d40-a16a-bfd50179d6ac`).
+pub const WINDOWS_RECOVERY: Guid = Guid.from_fields(
+    0xDE94_BBA4u32, 0x06D1u16, 0x4D40u16, 0xA1u8, 0x6Au8,
+    [0xBFu8, 0xD5u8, 0x01u8, 0x79u8, 0xD6u8, 0xACu8],
+)
+
+/// Linux filesystem data (`0fc63daf-8483-4772-8e79-3d69d8477de4`).
+pub const LINUX_FILESYSTEM: Guid = Guid.from_fields(
+    0x0FC6_3DAFu32, 0x8483u16, 0x4772u16, 0x8Eu8, 0x79u8,
+    [0x3Du8, 0x69u8, 0xD8u8, 0x47u8, 0x7Du8, 0xE4u8],
+)
+
+/// Linux swap partition (`0657fd6d-a4ab-43c4-84e5-0933c84b4f4f`).
+pub const LINUX_SWAP: Guid = Guid.from_fields(
+    0x0657_FD6Du32, 0xA4ABu16, 0x43C4u16, 0x84u8, 0xE5u8,
+    [0x09u8, 0x33u8, 0xC8u8, 0x4Bu8, 0x4Fu8, 0x4Fu8],
+)
+
+/// Linux Logical Volume Manager (LVM) (`e6d6d379-f507-44c2-a23c-238f2a3df928`).
+pub const LINUX_LVM: Guid = Guid.from_fields(
+    0xE6D6_D379u32, 0xF507u16, 0x44C2u16, 0xA2u8, 0x3Cu8,
+    [0x23u8, 0x8Fu8, 0x2Au8, 0x3Du8, 0xF9u8, 0x28u8],
+)
+
+/// Linux RAID partition (`a19d880f-05fc-4d3b-a006-743f0f84911e`).
+pub const LINUX_RAID: Guid = Guid.from_fields(
+    0xA19D_880Fu32, 0x05FCu16, 0x4D3Bu16, 0xA0u8, 0x06u8,
+    [0x74u8, 0x3Fu8, 0x0Fu8, 0x84u8, 0x91u8, 0x1Eu8],
+)
+
+/// Linux `/home` partition (`933ac7e1-2eb4-4f13-b844-0e14e2aef915`).
+pub const LINUX_HOME: Guid = Guid.from_fields(
+    0x933A_C7E1u32, 0x2EB4u16, 0x4F13u16, 0xB8u8, 0x44u8,
+    [0x0Eu8, 0x14u8, 0xE2u8, 0xAEu8, 0xF9u8, 0x15u8],
+)
+
+/// Linux root partition (x86-64) (`4f68bce3-e8cd-4db1-96e7-fbcaf984b709`).
+pub const LINUX_ROOT_X86_64: Guid = Guid.from_fields(
+    0x4F68_BCE3u32, 0xE8CDu16, 0x4DB1u16, 0x96u8, 0xE7u8,
+    [0xFBu8, 0xCAu8, 0xF9u8, 0x84u8, 0xB7u8, 0x09u8],
+)
+
+/// Linux root partition (ARM64 / AArch64) (`b921b045-1df0-41c3-af44-4c6f280d3fae`).
+pub const LINUX_ROOT_ARM64: Guid = Guid.from_fields(
+    0xB921_B045u32, 0x1DF0u16, 0x41C3u16, 0xAFu8, 0x44u8,
+    [0x4Cu8, 0x6Fu8, 0x28u8, 0x0Du8, 0x3Fu8, 0xAEu8],
+)
+
+/// Apple Hierarchical File System Plus (HFS+) (`48465300-0000-11aa-aa11-00306543ecac`).
+pub const APPLE_HFS_PLUS: Guid = Guid.from_fields(
+    0x4846_5300u32, 0x0000u16, 0x11AAu16, 0xAAu8, 0x11u8,
+    [0x00u8, 0x30u8, 0x65u8, 0x43u8, 0xECu8, 0xACu8],
+)
+
+/// Apple APFS container (`7c3457ef-0000-11aa-aa11-00306543ecac`).
+pub const APPLE_APFS: Guid = Guid.from_fields(
+    0x7C34_57EFu32, 0x0000u16, 0x11AAu16, 0xAAu8, 0x11u8,
+    [0x00u8, 0x30u8, 0x65u8, 0x43u8, 0xECu8, 0xACu8],
+)
+
+/// FreeBSD UFS partition (`516e7cb6-6ecf-11d6-8ff8-00022d09712b`).
+pub const FREEBSD_UFS: Guid = Guid.from_fields(
+    0x516E_7CB6u32, 0x6ECFu16, 0x11D6u16, 0x8Fu8, 0xF8u8,
+    [0x00u8, 0x02u8, 0x2Du8, 0x09u8, 0x71u8, 0x2Bu8],
+)
+
+/// FreeBSD ZFS partition (`516e7cba-6ecf-11d6-8ff8-00022d09712b`).
+pub const FREEBSD_ZFS: Guid = Guid.from_fields(
+    0x516E_7CBAu32, 0x6ECFu16, 0x11D6u16, 0x8Fu8, 0xF8u8,
+    [0x00u8, 0x02u8, 0x2Du8, 0x09u8, 0x71u8, 0x2Bu8],
+)
+
+/// ChromeOS kernel partition (`fe3a2a5d-4f32-41a7-b725-accc3285a309`).
+pub const CHROMEOS_KERNEL: Guid = Guid.from_fields(
+    0xFE3A_2A5Du32, 0x4F32u16, 0x41A7u16, 0xB7u8, 0x25u8,
+    [0xACu8, 0xCCu8, 0x32u8, 0x85u8, 0xA3u8, 0x09u8],
+)
+
+/// ChromeOS rootfs partition (`3cb8e202-3b7e-47dd-8a3c-7ff2a13cfcec`).
+pub const CHROMEOS_ROOTFS: Guid = Guid.from_fields(
+    0x3CB8_E202u32, 0x3B7Eu16, 0x47DDu16, 0x8Au8, 0x3Cu8,
+    [0x7Fu8, 0xF2u8, 0xA1u8, 0x3Cu8, 0xFCu8, 0xECu8],
+)
+
+/// Return a human-readable static label for any well-known Partition Type GUID.
+pub fn known_partition_type_name(g: Guid) -> Option<str> {
+    if g == UNUSED { .Some("Unused") }
+    else if g == EFI_SYSTEM { .Some("EFI System") }
+    else if g == LEGACY_MBR { .Some("Legacy MBR") }
+    else if g == BIOS_BOOT { .Some("BIOS Boot") }
+    else if g == MICROSOFT_RESERVED { .Some("Microsoft Reserved") }
+    else if g == MICROSOFT_BASIC_DATA { .Some("Microsoft Basic Data") }
+    else if g == MICROSOFT_LDM_METADATA { .Some("Microsoft LDM Metadata") }
+    else if g == MICROSOFT_LDM_DATA { .Some("Microsoft LDM Data") }
+    else if g == WINDOWS_RECOVERY { .Some("Windows Recovery") }
+    else if g == LINUX_FILESYSTEM { .Some("Linux Filesystem") }
+    else if g == LINUX_SWAP { .Some("Linux Swap") }
+    else if g == LINUX_LVM { .Some("Linux LVM") }
+    else if g == LINUX_RAID { .Some("Linux RAID") }
+    else if g == LINUX_HOME { .Some("Linux Home") }
+    else if g == LINUX_ROOT_X86_64 { .Some("Linux Root x86-64") }
+    else if g == LINUX_ROOT_ARM64 { .Some("Linux Root ARM64") }
+    else if g == APPLE_HFS_PLUS { .Some("Apple HFS+") }
+    else if g == APPLE_APFS { .Some("Apple APFS") }
+    else if g == FREEBSD_UFS { .Some("FreeBSD UFS") }
+    else if g == FREEBSD_ZFS { .Some("FreeBSD ZFS") }
+    else if g == CHROMEOS_KERNEL { .Some("ChromeOS Kernel") }
+    else if g == CHROMEOS_ROOTFS { .Some("ChromeOS Rootfs") }
+    else { .None }
+}

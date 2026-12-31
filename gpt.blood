@@ -1,0 +1,1016 @@
+/// UEFI GUID Partition Table (GPT) Header, Partition Entry, Attributes, zero-allocation
+/// `GptPartitionIter`, and `GptDiskView` (UEFI Specification v2.10 Section 5.3).
+///
+/// Supports 512 B and 4096 B logical sectors, Primary + Backup GPT cross-validation,
+/// automatic Primary->Backup fallback on primary corruption, full IEEE CRC-32 header
+/// and partition entry array verification, UTF-16LE partition names, and zero-allocation
+/// structural validation (usable range, non-overlap, and `unique_guid` uniqueness).
+namespace gpt_mbr
+
+/// Bit 0: Partition is required for the platform to function.
+pub const ATTR_REQUIRED_PARTITION: u64 = 1u64 << 0u64
+
+/// Bit 1: Firmware should not produce `EFI_BLOCK_IO_PROTOCOL` for this partition.
+pub const ATTR_NO_BLOCK_IO_PROTOCOL: u64 = 1u64 << 1u64
+
+/// Bit 2: Legacy BIOS bootable flag (ignored by UEFI boot loaders).
+pub const ATTR_LEGACY_BIOS_BOOTABLE: u64 = 1u64 << 2u64
+
+/// Bit shift for partition-type-specific attribute bits (`48..=63`).
+pub const ATTR_TYPE_SPECIFIC_SHIFT: u64 = 48u64
+
+/// Mask covering type-specific attribute bits (`48..=63`).
+pub const ATTR_TYPE_SPECIFIC_MASK: u64 = 0xFFFF_0000_0000_0000u64
+
+/// 64-bit GPT Partition Entry attribute flags (UEFI v2.10 Table 5-8).
+@derive(Copy, Eq, Show)
+pub struct GptAttributes {
+    pub bits: u64
+}
+
+pub fn GptAttributes.empty() -> GptAttributes {
+    GptAttributes { bits: 0u64 }
+}
+
+pub fn GptAttributes.from_raw(bits: u64) -> GptAttributes {
+    GptAttributes { bits: bits }
+}
+
+@inline(always)
+pub fn GptAttributes.raw(a: GptAttributes) -> u64 {
+    a.bits
+}
+
+@inline(always)
+pub fn GptAttributes.is_required_partition(a: GptAttributes) -> bool {
+    (a.bits & ATTR_REQUIRED_PARTITION) != 0u64
+}
+
+@inline(always)
+pub fn GptAttributes.is_no_block_io_protocol(a: GptAttributes) -> bool {
+    (a.bits & ATTR_NO_BLOCK_IO_PROTOCOL) != 0u64
+}
+
+@inline(always)
+pub fn GptAttributes.is_legacy_bios_bootable(a: GptAttributes) -> bool {
+    (a.bits & ATTR_LEGACY_BIOS_BOOTABLE) != 0u64
+}
+
+@inline(always)
+pub fn GptAttributes.type_specific(a: GptAttributes) -> u16 {
+    (a.bits >> ATTR_TYPE_SPECIFIC_SHIFT).to_u16()
+}
+
+pub fn GptAttributes.with_required_partition(a: GptAttributes, set: bool) -> GptAttributes {
+    let next: u64 = if set { a.bits | ATTR_REQUIRED_PARTITION } else { a.bits & (ATTR_REQUIRED_PARTITION ^ std.u64.MAX) }
+    GptAttributes { bits: next }
+}
+
+pub fn GptAttributes.with_no_block_io_protocol(a: GptAttributes, set: bool) -> GptAttributes {
+    let next: u64 = if set { a.bits | ATTR_NO_BLOCK_IO_PROTOCOL } else { a.bits & (ATTR_NO_BLOCK_IO_PROTOCOL ^ std.u64.MAX) }
+    GptAttributes { bits: next }
+}
+
+pub fn GptAttributes.with_legacy_bios_bootable(a: GptAttributes, set: bool) -> GptAttributes {
+    let next: u64 = if set { a.bits | ATTR_LEGACY_BIOS_BOOTABLE } else { a.bits & (ATTR_LEGACY_BIOS_BOOTABLE ^ std.u64.MAX) }
+    GptAttributes { bits: next }
+}
+
+pub fn GptAttributes.with_type_specific(a: GptAttributes, hi: u16) -> GptAttributes {
+    let cleared: u64 = a.bits & (ATTR_TYPE_SPECIFIC_MASK ^ std.u64.MAX)
+    GptAttributes { bits: cleared | (hi.to_u64() << ATTR_TYPE_SPECIFIC_SHIFT) }
+}
+
+// ---------------------------------------------------------------------------
+// GptHeader (UEFI v2.10 Table 5-5, 92 canonical bytes)
+// ---------------------------------------------------------------------------
+
+/// UEFI GUID Partition Table Header (92 canonical bytes at LBA 1 and last LBA).
+@derive(Copy, Eq, Show)
+pub struct GptHeader {
+    pub signature: u64
+    pub revision: u32
+    pub header_size: u32
+    pub header_crc32: u32
+    pub reserved: u32
+    pub my_lba: u64
+    pub alternate_lba: u64
+    pub first_usable_lba: u64
+    pub last_usable_lba: u64
+    pub disk_guid: Guid
+    pub partition_entry_lba: u64
+    pub number_of_partition_entries: u32
+    pub size_of_partition_entry: u32
+    pub partition_entry_array_crc32: u32
+}
+
+@inline(always)
+pub fn GptHeader.revision_major(h: GptHeader) -> u16 {
+    (h.revision >> 16u32).to_u16()
+}
+
+@inline(always)
+pub fn GptHeader.revision_minor(h: GptHeader) -> u16 {
+    (h.revision & 0xFFFFu32).to_u16()
+}
+
+/// Exact byte length of the Partition Entry Array (`number_of_partition_entries * size_of_partition_entry`).
+pub fn GptHeader.partition_array_bytes(h: GptHeader) -> u64 fails { GptError } {
+    checked_mul_u64(h.number_of_partition_entries.to_u64(), h.size_of_partition_entry.to_u64())?
+}
+
+/// Number of logical blocks occupied by the Partition Entry Array (`ceil(array_bytes / block_size)`).
+pub fn GptHeader.partition_array_blocks(h: GptHeader, bs: BlockSize) -> u64 fails { GptError } {
+    let bytes: u64 = h.partition_array_bytes()?
+    div_ceil_u64(bytes, bs.to_u64())
+}
+
+/// Compute the IEEE CRC-32 of a GPT Header block over `block[0..header_size]`
+/// with bytes `16..20` (`header_crc32`) treated as four zero bytes.
+/// Supports both canonical 92-byte headers and extended `header_size > 92` headers.
+pub fn calculate_header_block_crc32(block: [u8], header_size: u32) -> u32 fails { GptError } {
+    let hlen: u64 = header_size.to_u64()
+    if header_size < GPT_HEADER_MIN_SIZE || hlen > block.len() {
+        fail .Truncated { needed: hlen, available: block.len() }
+    }
+    let zeros: [u8; 4] = [0u8; 4]
+    let crc: u32 = crc32_ieee_update(0u32, block[0u64..16u64])
+    crc = crc32_ieee_update(crc, zeros)
+    crc32_ieee_update(crc, block[20u64..hlen])
+}
+
+/// Serialize a canonical 92-byte `GptHeader` into `out[0..92]`.
+pub fn GptHeader.write_into(h: GptHeader, mut out: [u8]) -> u64 fails { GptError } {
+    let min_len: u64 = GPT_HEADER_MIN_SIZE.to_u64()
+    if out.len() < min_len {
+        fail .BufferTooSmall { needed: min_len, available: out.len() }
+    }
+    write_u64_le(mut out, 0u64, h.signature)
+    write_u32_le(mut out, 8u64, h.revision)
+    write_u32_le(mut out, 12u64, h.header_size)
+    write_u32_le(mut out, 16u64, h.header_crc32)
+    write_u32_le(mut out, 20u64, h.reserved)
+    write_u64_le(mut out, 24u64, h.my_lba)
+    write_u64_le(mut out, 32u64, h.alternate_lba)
+    write_u64_le(mut out, 40u64, h.first_usable_lba)
+    write_u64_le(mut out, 48u64, h.last_usable_lba)
+    let i: u64 = 0u64
+    while i < 16u64 {
+        out[56u64 + i] = h.disk_guid.bytes[i]
+        i += 1u64
+    }
+    write_u64_le(mut out, 72u64, h.partition_entry_lba)
+    write_u32_le(mut out, 80u64, h.number_of_partition_entries)
+    write_u32_le(mut out, 84u64, h.size_of_partition_entry)
+    write_u32_le(mut out, 88u64, h.partition_entry_array_crc32)
+    min_len
+}
+
+/// Calculate the canonical 92-byte IEEE CRC-32 of a `GptHeader` struct.
+pub fn GptHeader.calculate_crc32(h: GptHeader) -> u32 {
+    let raw: [u8; 92] = [0u8; 92]
+    write_u64_le(mut raw, 0u64, h.signature)
+    write_u32_le(mut raw, 8u64, h.revision)
+    write_u32_le(mut raw, 12u64, h.header_size)
+    // bytes 16..20 stay 0 for CRC-32 calculation
+    write_u32_le(mut raw, 20u64, h.reserved)
+    write_u64_le(mut raw, 24u64, h.my_lba)
+    write_u64_le(mut raw, 32u64, h.alternate_lba)
+    write_u64_le(mut raw, 40u64, h.first_usable_lba)
+    write_u64_le(mut raw, 48u64, h.last_usable_lba)
+    let i: u64 = 0u64
+    while i < 16u64 {
+        raw[56u64 + i] = h.disk_guid.bytes[i]
+        i += 1u64
+    }
+    write_u64_le(mut raw, 72u64, h.partition_entry_lba)
+    write_u32_le(mut raw, 80u64, h.number_of_partition_entries)
+    write_u32_le(mut raw, 84u64, h.size_of_partition_entry)
+    write_u32_le(mut raw, 88u64, h.partition_entry_array_crc32)
+    crc32_ieee(raw)
+}
+
+/// Parse and strictly validate a GPT Header block at `expected_lba` for `block_size`.
+pub fn GptHeader.parse_block(
+    block: [u8],
+    expected_lba: u64,
+    block_size: BlockSize,
+) -> GptHeader fails { GptError } {
+    let bsz: u64 = block_size.to_u64()
+    if block.len() < bsz {
+        fail .Truncated { needed: bsz, available: block.len() }
+    }
+    let sig: u64 = read_u64_le(block, 0u64)
+    if sig != GPT_SIGNATURE {
+        fail .InvalidGptSignature { found: sig }
+    }
+    let rev: u32 = read_u32_le(block, 8u64)
+    if rev != GPT_REVISION_1_0 {
+        fail .UnsupportedGptRevision { revision: rev }
+    }
+    let hdr_size: u32 = read_u32_le(block, 12u64)
+    if hdr_size < GPT_HEADER_MIN_SIZE || hdr_size > block_size.to_u32() {
+        fail .InvalidHeaderSize { header_size: hdr_size, block_size: block_size.to_u32() }
+    }
+    let hdr_crc: u32 = read_u32_le(block, 16u64)
+    let reserved: u32 = read_u32_le(block, 20u64)
+    if reserved != 0u32 {
+        fail .NonZeroHeaderReserved { reserved: reserved }
+    }
+
+    let computed_crc: u32 = calculate_header_block_crc32(block, hdr_size)?
+    if computed_crc != hdr_crc {
+        fail .HeaderCrcMismatch { expected: hdr_crc, actual: computed_crc }
+    }
+
+    let my_lba: u64 = read_u64_le(block, 24u64)
+    if my_lba != expected_lba {
+        fail .HeaderMyLbaMismatch { expected: expected_lba, actual: my_lba }
+    }
+    let alt_lba: u64 = read_u64_le(block, 32u64)
+    let first_usable: u64 = read_u64_le(block, 40u64)
+    let last_usable: u64 = read_u64_le(block, 48u64)
+    if first_usable > last_usable {
+        fail .InvalidUsableRange { first_lba: first_usable, last_lba: last_usable }
+    }
+    let disk_guid: Guid = Guid.from_slice(block[56u64..72u64])?
+    let entry_lba: u64 = read_u64_le(block, 72u64)
+    let num_entries: u32 = read_u32_le(block, 80u64)
+    let entry_size: u32 = read_u32_le(block, 84u64)
+    let array_crc: u32 = read_u32_le(block, 88u64)
+
+    if num_entries == 0u32 || num_entries > MAX_PARTITION_ENTRIES {
+        fail .InvalidPartitionEntryCount { count: num_entries }
+    }
+    if entry_size < GPT_ENTRY_MIN_SIZE || !is_power_of_two_u32(entry_size) || entry_size > block_size.to_u32() {
+        fail .InvalidPartitionEntrySize { entry_size: entry_size }
+    }
+
+    GptHeader {
+        signature: sig,
+        revision: rev,
+        header_size: hdr_size,
+        header_crc32: hdr_crc,
+        reserved: reserved,
+        my_lba: my_lba,
+        alternate_lba: alt_lba,
+        first_usable_lba: first_usable,
+        last_usable_lba: last_usable,
+        disk_guid: disk_guid,
+        partition_entry_lba: entry_lba,
+        number_of_partition_entries: num_entries,
+        size_of_partition_entry: entry_size,
+        partition_entry_array_crc32: array_crc,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GptPartitionEntry (Owned Value) & GptPartitionEntryView (Zero-Copy Slice View)
+// ---------------------------------------------------------------------------
+
+/// Owned 128-byte GPT Partition Entry (UEFI v2.10 Table 5-6).
+@derive(Copy, Eq, Show)
+pub struct GptPartitionEntry {
+    pub type_guid: Guid
+    pub unique_guid: Guid
+    pub starting_lba: u64
+    pub ending_lba: u64
+    pub attributes: GptAttributes
+    pub name_utf16le: [u8; 72]
+}
+
+/// Create an empty/unused partition entry (all zero bytes).
+pub fn GptPartitionEntry.unused() -> GptPartitionEntry {
+    GptPartitionEntry {
+        type_guid: UNUSED,
+        unique_guid: GUID_ZERO,
+        starting_lba: 0u64,
+        ending_lba: 0u64,
+        attributes: GptAttributes.empty(),
+        name_utf16le: [0u8; 72],
+    }
+}
+
+/// Construct a `GptPartitionEntry` encoding UTF-8 `name_utf8` bytes into the 72-byte
+/// NUL-terminated UTF-16LE label (supports BMP and surrogate pairs).
+pub fn GptPartitionEntry.new_bytes(
+    type_guid: Guid,
+    unique_guid: Guid,
+    starting_lba: u64,
+    ending_lba: u64,
+    attributes: GptAttributes,
+    name_utf8: [u8],
+) -> GptPartitionEntry fails { GptError } {
+    let raw_name: [u8; 72] = [0u8; 72]
+    let _ = utf8_to_utf16le_into(name_utf8, mut raw_name, false)?
+    GptPartitionEntry {
+        type_guid: type_guid,
+        unique_guid: unique_guid,
+        starting_lba: starting_lba,
+        ending_lba: ending_lba,
+        attributes: attributes,
+        name_utf16le: raw_name,
+    }
+}
+
+/// Construct a `GptPartitionEntry` from a UTF-8 `str` partition label.
+pub fn GptPartitionEntry.new(
+    type_guid: Guid,
+    unique_guid: Guid,
+    starting_lba: u64,
+    ending_lba: u64,
+    attributes: GptAttributes,
+    name: str,
+) -> GptPartitionEntry fails { GptError } {
+    let utf8_bytes: Vec<u8> = std.bytes.of_str(name)
+    GptPartitionEntry.new_bytes(
+        type_guid,
+        unique_guid,
+        starting_lba,
+        ending_lba,
+        attributes,
+        utf8_bytes.view_of(),
+    )?
+}
+
+@inline(always)
+pub fn GptPartitionEntry.is_used(e: GptPartitionEntry) -> bool {
+    !e.type_guid.is_zero()
+}
+
+pub fn GptPartitionEntry.lba_range(e: GptPartitionEntry) -> Option<LbaRange> {
+    if !e.is_used() {
+        return .None
+    }
+    LbaRange.new(e.starting_lba, e.ending_lba)
+}
+
+@inline(always)
+pub fn GptPartitionEntry.name_is_empty(e: GptPartitionEntry) -> bool {
+    e.name_utf16le[0] == 0u8 && e.name_utf16le[1] == 0u8
+}
+
+/// Set the partition name from UTF-8 bytes (zero-alloc, BMP + surrogate pairs).
+pub fn GptPartitionEntry.set_name_utf8(mut e: GptPartitionEntry, name_utf8: [u8]) -> u64 fails { GptError } {
+    utf8_to_utf16le_into(name_utf8, mut e.name_utf16le, false)?
+}
+
+/// Decode the UTF-16LE partition name into `dst` as UTF-8 with zero heap allocations.
+pub fn GptPartitionEntry.name_utf8_into(e: GptPartitionEntry, mut dst: [u8]) -> u64 fails { GptError } {
+    utf16le_nul_to_utf8_into(e.name_utf16le, mut dst)?
+}
+
+/// Lossy zero-alloc UTF-16LE partition name decoding into `dst` as UTF-8.
+pub fn GptPartitionEntry.name_utf8_lossy_into(e: GptPartitionEntry, mut dst: [u8]) -> u64 fails { GptError } {
+    utf16le_nul_to_utf8_lossy_into(e.name_utf16le, mut dst)?
+}
+
+/// Decode the UTF-16LE partition name into an owned UTF-8 `str`.
+pub fn GptPartitionEntry.name_str(e: GptPartitionEntry) -> str fails { GptError } {
+    let tmp: [u8; 144] = [0u8; 144]
+    let n: u64 = e.name_utf8_into(mut tmp)?
+    std.text.from_utf8_slice(tmp[0u64..n]) catch { std.Malformed => fail .InvalidUtf16 }
+}
+
+/// Parse one 128-byte GPT Partition Entry from `buf[0..128]`.
+pub fn GptPartitionEntry.parse(buf: [u8]) -> GptPartitionEntry fails { GptError } {
+    if buf.len() < 128u64 {
+        fail .Truncated { needed: 128u64, available: buf.len() }
+    }
+    let name: [u8; 72] = [0u8; 72]
+    let i: u64 = 0u64
+    while i < 72u64 {
+        name[i] = buf[56u64 + i]
+        i += 1u64
+    }
+    GptPartitionEntry {
+        type_guid: Guid.from_slice(buf[0u64..16u64])?,
+        unique_guid: Guid.from_slice(buf[16u64..32u64])?,
+        starting_lba: read_u64_le(buf, 32u64),
+        ending_lba: read_u64_le(buf, 40u64),
+        attributes: GptAttributes.from_raw(read_u64_le(buf, 48u64)),
+        name_utf16le: name,
+    }
+}
+
+/// Serialize one 128-byte GPT Partition Entry into `out[0..128]`.
+pub fn GptPartitionEntry.write_into(e: GptPartitionEntry, mut out: [u8]) -> u64 fails { GptError } {
+    if out.len() < 128u64 {
+        fail .BufferTooSmall { needed: 128u64, available: out.len() }
+    }
+    let i: u64 = 0u64
+    while i < 16u64 {
+        out[i] = e.type_guid.bytes[i]
+        out[16u64 + i] = e.unique_guid.bytes[i]
+        i += 1u64
+    }
+    write_u64_le(mut out, 32u64, e.starting_lba)
+    write_u64_le(mut out, 40u64, e.ending_lba)
+    write_u64_le(mut out, 48u64, e.attributes.bits)
+    let k: u64 = 0u64
+    while k < 72u64 {
+        out[56u64 + k] = e.name_utf16le[k]
+        k += 1u64
+    }
+    128u64
+}
+
+/// Zero-copy view of one GPT Partition Entry borrowing its 72-byte UTF-16LE name slice
+/// directly from the disk image (`0` heap allocations).
+@derive(Copy, Eq)
+pub struct GptPartitionEntryView {
+    pub index: u32
+    pub type_guid: Guid
+    pub unique_guid: Guid
+    pub starting_lba: u64
+    pub ending_lba: u64
+    pub attributes: GptAttributes
+    pub name_utf16le: [u8]
+}
+
+@inline(always)
+pub fn GptPartitionEntryView.is_used(e: GptPartitionEntryView) -> bool {
+    !e.type_guid.is_zero()
+}
+
+pub fn GptPartitionEntryView.lba_range(e: GptPartitionEntryView) -> Option<LbaRange> {
+    if !e.is_used() {
+        return .None
+    }
+    LbaRange.new(e.starting_lba, e.ending_lba)
+}
+
+pub fn GptPartitionEntryView.size_in_blocks(e: GptPartitionEntryView) -> u64 fails { GptError } {
+    let .Some(r) = e.lba_range() else { return 0u64 }
+    r.num_blocks()?
+}
+
+pub fn GptPartitionEntryView.size_in_bytes(e: GptPartitionEntryView, bs: BlockSize) -> u64 fails { GptError } {
+    let .Some(r) = e.lba_range() else { return 0u64 }
+    r.num_bytes(bs)?
+}
+
+@inline(always)
+pub fn GptPartitionEntryView.name_is_empty(e: GptPartitionEntryView) -> bool {
+    e.name_utf16le.len() < 2u64 || (e.name_utf16le[0] == 0u8 && e.name_utf16le[1] == 0u8)
+}
+
+/// Zero-allocation UTF-16LE -> UTF-8 decoding into `dst` (supports BMP + surrogate pairs).
+pub fn GptPartitionEntryView.name_utf8_into(e: GptPartitionEntryView, mut dst: [u8]) -> u64 fails { GptError } {
+    utf16le_nul_to_utf8_into(e.name_utf16le, mut dst)?
+}
+
+/// Zero-allocation lossy UTF-16LE -> UTF-8 decoding into `dst`.
+pub fn GptPartitionEntryView.name_utf8_lossy_into(e: GptPartitionEntryView, mut dst: [u8]) -> u64 fails { GptError } {
+    utf16le_nul_to_utf8_lossy_into(e.name_utf16le, mut dst)?
+}
+
+/// Decode the UTF-16LE partition name into an owned UTF-8 `str`.
+pub fn GptPartitionEntryView.name_str(e: GptPartitionEntryView) -> str fails { GptError } {
+    let tmp: [u8; 144] = [0u8; 144]
+    let n: u64 = e.name_utf8_into(mut tmp)?
+    std.text.from_utf8_slice(tmp[0u64..n]) catch { std.Malformed => fail .InvalidUtf16 }
+}
+
+/// Copy this zero-copy view into an owned `GptPartitionEntry`.
+pub fn GptPartitionEntryView.to_owned(e: GptPartitionEntryView) -> GptPartitionEntry {
+    let name: [u8; 72] = [0u8; 72]
+    let n: u64 = if e.name_utf16le.len() < 72u64 { e.name_utf16le.len() } else { 72u64 }
+    let i: u64 = 0u64
+    while i < n {
+        name[i] = e.name_utf16le[i]
+        i += 1u64
+    }
+    GptPartitionEntry {
+        type_guid: e.type_guid,
+        unique_guid: e.unique_guid,
+        starting_lba: e.starting_lba,
+        ending_lba: e.ending_lba,
+        attributes: e.attributes,
+        name_utf16le: name,
+    }
+}
+
+@inline(always)
+priv fn parse_entry_view_unchecked(raw: [u8], off: u64, index: u32) -> GptPartitionEntryView {
+    let tg: Guid = Guid {
+        bytes: [
+            raw[off], raw[off + 1u64], raw[off + 2u64], raw[off + 3u64],
+            raw[off + 4u64], raw[off + 5u64], raw[off + 6u64], raw[off + 7u64],
+            raw[off + 8u64], raw[off + 9u64], raw[off + 10u64], raw[off + 11u64],
+            raw[off + 12u64], raw[off + 13u64], raw[off + 14u64], raw[off + 15u64],
+        ]
+    }
+    let ug: Guid = Guid {
+        bytes: [
+            raw[off + 16u64], raw[off + 17u64], raw[off + 18u64], raw[off + 19u64],
+            raw[off + 20u64], raw[off + 21u64], raw[off + 22u64], raw[off + 23u64],
+            raw[off + 24u64], raw[off + 25u64], raw[off + 26u64], raw[off + 27u64],
+            raw[off + 28u64], raw[off + 29u64], raw[off + 30u64], raw[off + 31u64],
+        ]
+    }
+    GptPartitionEntryView {
+        index: index,
+        type_guid: tg,
+        unique_guid: ug,
+        starting_lba: read_u64_le(raw, off + 32u64),
+        ending_lba: read_u64_le(raw, off + 40u64),
+        attributes: GptAttributes.from_raw(read_u64_le(raw, off + 48u64)),
+        name_utf16le: raw[off + 56u64..off + 128u64],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc GptPartitionIter
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation `@derive(Copy)` iterator over a validated GPT Partition Entry Array.
+@derive(Copy)
+pub struct GptPartitionIter {
+    priv array_bytes: [u8]
+    priv entry_size: u64
+    priv num_entries: u32
+    priv next_index: u32
+    priv skip_unused: bool
+}
+
+/// Advance the iterator to the next partition entry (skipping unused slots when `skip_unused` is true).
+pub fn GptPartitionIter.next(mut it: GptPartitionIter) -> Option<GptPartitionEntryView> {
+    while it.next_index < it.num_entries {
+        let idx: u32 = it.next_index
+        it.next_index += 1u32
+        let off: u64 = idx.to_u64() * it.entry_size
+        if it.skip_unused {
+            // Fast 16-byte zero check before constructing the full entry view.
+            let lo: u64 = read_u64_le(it.array_bytes, off)
+            let hi: u64 = read_u64_le(it.array_bytes, off + 8u64)
+            if (lo | hi) == 0u64 {
+                continue
+            }
+        }
+        return .Some(parse_entry_view_unchecked(it.array_bytes, off, idx))
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// GptDiskView — Full Zero-Alloc Primary + Backup GPT & MBR Disk View
+// ---------------------------------------------------------------------------
+
+/// Indicates whether the active GPT table came from the Primary GPT (LBA 1)
+/// or fell back automatically to the Backup GPT (last LBA).
+@derive(Copy, Eq, Show)
+pub enum GptSource {
+    Primary
+    BackupFallback
+}
+
+/// Validation options for `GptDiskView.parse_with`.
+@derive(Copy, Eq, Show)
+pub struct GptParseOptions {
+    /// Require LBA 0 to be a valid UEFI Protective MBR (`0xEE` at LBA 1).
+    pub require_protective_mbr: bool
+    /// Verify the Backup GPT Header and Backup Partition Entry Array when present.
+    pub verify_backup: bool
+    /// Require both Primary and Backup GPT to be valid and mutually consistent.
+    pub require_backup: bool
+    /// Automatically fall back to the Backup GPT if the Primary GPT is corrupted.
+    pub allow_backup_fallback: bool
+    /// Run structural validation over all active partitions (usable range, non-overlap, unique GUID).
+    pub validate_partitions: bool
+    /// Reject active partitions whose `unique_guid` is `GUID_ZERO`.
+    pub require_nonzero_unique_guid: bool
+}
+
+/// Default tolerant options: verifies MBR signature, Primary + Backup GPT with automatic
+/// Primary->Backup fallback, cross-validation when both exist, and full partition validation.
+pub fn GptParseOptions.standard() -> GptParseOptions {
+    GptParseOptions {
+        require_protective_mbr: false,
+        verify_backup: true,
+        require_backup: false,
+        allow_backup_fallback: true,
+        validate_partitions: true,
+        require_nonzero_unique_guid: false,
+    }
+}
+
+/// Strict UEFI options: requires Protective MBR, valid Primary AND Backup GPT with full
+/// cross-validation, no fallback, non-overlapping partitions, and unique non-zero GUIDs.
+pub fn GptParseOptions.strict() -> GptParseOptions {
+    GptParseOptions {
+        require_protective_mbr: true,
+        verify_backup: true,
+        require_backup: true,
+        allow_backup_fallback: false,
+        validate_partitions: true,
+        require_nonzero_unique_guid: true,
+    }
+}
+
+/// Zero-allocation `@derive(Copy)` view over a complete MBR + UEFI GPT disk image `[u8]`.
+@derive(Copy, Eq)
+pub struct GptDiskView {
+    pub image: [u8]
+    pub block_size: BlockSize
+    pub total_blocks: u64
+    pub mbr: MasterBootRecordView
+    pub header: GptHeader
+    pub primary_header: Option<GptHeader>
+    pub backup_header: Option<GptHeader>
+    pub source: GptSource
+    priv array_offset: u64
+    priv array_bytes_len: u64
+}
+
+priv struct ValidatedTable {
+    priv header: GptHeader
+    priv array_offset: u64
+    priv array_bytes_len: u64
+}
+
+/// Validate a GPT Header at `header_lba` together with its Partition Entry Array bounds & CRC-32.
+priv fn validate_gpt_table(
+    image: [u8],
+    bs: BlockSize,
+    total_blocks: u64,
+    header_lba: u64,
+) -> ValidatedTable fails { GptError } {
+    let bsz: u64 = bs.to_u64()
+    let hdr_off: u64 = checked_mul_u64(header_lba, bsz)?
+    let hdr_end: u64 = checked_add_u64(hdr_off, bsz)?
+    if hdr_end > image.len() {
+        fail .Truncated { needed: hdr_end, available: image.len() }
+    }
+    let hdr: GptHeader = GptHeader.parse_block(image[hdr_off..hdr_end], header_lba, bs)?
+
+    if hdr.last_usable_lba >= total_blocks || hdr.first_usable_lba < 2u64 {
+        fail .InvalidUsableRange { first_lba: hdr.first_usable_lba, last_lba: hdr.last_usable_lba }
+    }
+    if hdr.alternate_lba >= total_blocks || hdr.alternate_lba == hdr.my_lba {
+        fail .PrimaryBackupMismatch
+    }
+
+    let arr_len: u64 = hdr.partition_array_bytes()?
+    let arr_blocks: u64 = hdr.partition_array_blocks(bs)?
+    let arr_end_lba: u64 = checked_add_u64(hdr.partition_entry_lba, arr_blocks)?
+    if hdr.partition_entry_lba == 0u64 || arr_end_lba > total_blocks {
+        fail .PartitionArrayOutOfBounds { start_lba: hdr.partition_entry_lba, byte_len: arr_len }
+    }
+    // Array must not overlap its own header block.
+    if header_lba >= hdr.partition_entry_lba && header_lba < arr_end_lba {
+        fail .PartitionArrayOutOfBounds { start_lba: hdr.partition_entry_lba, byte_len: arr_len }
+    }
+
+    let arr_off: u64 = checked_mul_u64(hdr.partition_entry_lba, bsz)?
+    let arr_end: u64 = checked_add_u64(arr_off, arr_len)?
+    if arr_end > image.len() {
+        fail .PartitionArrayOutOfBounds { start_lba: hdr.partition_entry_lba, byte_len: arr_len }
+    }
+
+    let computed_arr_crc: u32 = crc32_ieee(image[arr_off..arr_end])
+    if computed_arr_crc != hdr.partition_entry_array_crc32 {
+        fail .PartitionArrayCrcMismatch {
+            expected: hdr.partition_entry_array_crc32,
+            actual: computed_arr_crc,
+        }
+    }
+
+    ValidatedTable {
+        header: hdr,
+        array_offset: arr_off,
+        array_bytes_len: arr_len,
+    }
+}
+
+/// Cross-validate Primary and Backup GPT headers according to UEFI v2.10 Section 5.3.2.
+priv fn cross_validate_headers(primary: GptHeader, backup: GptHeader) fails { GptError } {
+    if primary.alternate_lba != backup.my_lba || backup.alternate_lba != primary.my_lba {
+        fail .PrimaryBackupMismatch
+    }
+    if primary.disk_guid != backup.disk_guid {
+        fail .PrimaryBackupMismatch
+    }
+    if primary.first_usable_lba != backup.first_usable_lba
+        || primary.last_usable_lba != backup.last_usable_lba
+    {
+        fail .PrimaryBackupMismatch
+    }
+    if primary.number_of_partition_entries != backup.number_of_partition_entries
+        || primary.size_of_partition_entry != backup.size_of_partition_entry
+    {
+        fail .PrimaryBackupMismatch
+    }
+    if primary.partition_entry_array_crc32 != backup.partition_entry_array_crc32 {
+        fail .PrimaryBackupMismatch
+    }
+}
+
+/// Zero-allocation structural validation of active partitions in `array_bytes`:
+/// - `starting_lba <= ending_lba` and within `[first_usable_lba, last_usable_lba]`
+/// - No two active partitions overlap on disk
+/// - No two active partitions share a `unique_guid` (and optional non-zero `unique_guid` check)
+priv fn validate_partition_entries(
+    array_bytes: [u8],
+    hdr: GptHeader,
+    require_nonzero_unique_guid: bool,
+) fails { GptError } {
+    let esz: u64 = hdr.size_of_partition_entry.to_u64()
+    let n: u32 = hdr.number_of_partition_entries
+    let i: u32 = 0u32
+    while i < n {
+        let off_i: u64 = i.to_u64() * esz
+        let lo_i: u64 = read_u64_le(array_bytes, off_i)
+        let hi_i: u64 = read_u64_le(array_bytes, off_i + 8u64)
+        if (lo_i | hi_i) != 0u64 {
+            let start_i: u64 = read_u64_le(array_bytes, off_i + 32u64)
+            let end_i: u64 = read_u64_le(array_bytes, off_i + 40u64)
+            if start_i > end_i || start_i < hdr.first_usable_lba || end_i > hdr.last_usable_lba {
+                fail .PartitionOutOfUsableRange { index: i, start_lba: start_i, end_lba: end_i }
+            }
+            let ug_lo_i: u64 = read_u64_le(array_bytes, off_i + 16u64)
+            let ug_hi_i: u64 = read_u64_le(array_bytes, off_i + 24u64)
+            if require_nonzero_unique_guid && (ug_lo_i | ug_hi_i) == 0u64 {
+                fail .DuplicateUniqueGuid { first_index: i, second_index: i }
+            }
+
+            let j: u32 = i + 1u32
+            while j < n {
+                let off_j: u64 = j.to_u64() * esz
+                let lo_j: u64 = read_u64_le(array_bytes, off_j)
+                let hi_j: u64 = read_u64_le(array_bytes, off_j + 8u64)
+                if (lo_j | hi_j) != 0u64 {
+                    let start_j: u64 = read_u64_le(array_bytes, off_j + 32u64)
+                    let end_j: u64 = read_u64_le(array_bytes, off_j + 40u64)
+                    if start_i <= end_j && start_j <= end_i {
+                        fail .OverlappingPartitions { first_index: i, second_index: j }
+                    }
+                    let ug_lo_j: u64 = read_u64_le(array_bytes, off_j + 16u64)
+                    let ug_hi_j: u64 = read_u64_le(array_bytes, off_j + 24u64)
+                    if ug_lo_i == ug_lo_j && ug_hi_i == ug_hi_j {
+                        fail .DuplicateUniqueGuid { first_index: i, second_index: j }
+                    }
+                }
+                j += 1u32
+            }
+        }
+        i += 1u32
+    }
+}
+
+/// Parse a GPT disk image with explicit `BlockSize` and `GptParseOptions`.
+pub fn GptDiskView.parse_with(
+    image: [u8],
+    block_size: BlockSize,
+    opts: GptParseOptions,
+) -> GptDiskView fails { GptError } {
+    let bsz: u64 = block_size.to_u64()
+    if image.len() == 0u64 || !block_size.is_multiple(image.len()) {
+        fail .InvalidDiskSize { bytes: image.len(), block_size: block_size.to_u32() }
+    }
+    let total_blocks: u64 = image.len() / bsz
+    // Minimum GPT disk: LBA 0 (MBR) + LBA 1 (Primary Header) + 1 Pri Array + 1 Usable + 1 Bak Array + 1 Bak Header = 6 blocks
+    if total_blocks < 6u64 {
+        fail .InvalidDiskSize { bytes: image.len(), block_size: block_size.to_u32() }
+    }
+
+    let mbr: MasterBootRecordView = MasterBootRecordView.parse(image[0u64..MBR_SIZE])?
+    if opts.require_protective_mbr && !mbr.is_protective_mbr() {
+        fail .MissingProtectiveMbr
+    }
+
+    let last_lba: u64 = total_blocks - 1u64
+    let pri_res: Result<ValidatedTable, GptError> = try validate_gpt_table(image, block_size, total_blocks, 1u64)
+
+    match pri_res {
+        .Ok(pri) => {
+            let bak_hdr: Option<GptHeader> = .None
+            if opts.verify_backup {
+                let bak_res: Result<ValidatedTable, GptError> =
+                    try validate_gpt_table(image, block_size, total_blocks, last_lba)
+                match bak_res {
+                    .Ok(bak) => {
+                        cross_validate_headers(pri.header, bak.header)?
+                        bak_hdr = .Some(bak.header)
+                    }
+                    .Err(e) => {
+                        if opts.require_backup {
+                            fail e
+                        }
+                    }
+                }
+            }
+            if opts.validate_partitions {
+                let arr: [u8] = image[pri.array_offset..pri.array_offset + pri.array_bytes_len]
+                validate_partition_entries(arr, pri.header, opts.require_nonzero_unique_guid)?
+            }
+            GptDiskView {
+                image: image,
+                block_size: block_size,
+                total_blocks: total_blocks,
+                mbr: mbr,
+                header: pri.header,
+                primary_header: .Some(pri.header),
+                backup_header: bak_hdr,
+                source: .Primary,
+                array_offset: pri.array_offset,
+                array_bytes_len: pri.array_bytes_len,
+            }
+        }
+        .Err(pri_err) => {
+            if !opts.allow_backup_fallback {
+                fail pri_err
+            }
+            let bak: ValidatedTable = validate_gpt_table(image, block_size, total_blocks, last_lba) catch {
+                GptError.Truncated { .. }
+                | GptError.BufferTooSmall { .. }
+                | GptError.IntegerOverflow
+                | GptError.InvalidBlockSize { .. }
+                | GptError.InvalidDiskSize { .. }
+                | GptError.InvalidGuidLength { .. }
+                | GptError.InvalidGuidSeparator { .. }
+                | GptError.InvalidGuidHex { .. }
+                | GptError.InvalidMbrSignature { .. }
+                | GptError.MissingProtectiveMbr
+                | GptError.InvalidMbrPartition { .. }
+                | GptError.InvalidGptSignature { .. }
+                | GptError.UnsupportedGptRevision { .. }
+                | GptError.InvalidHeaderSize { .. }
+                | GptError.NonZeroHeaderReserved { .. }
+                | GptError.HeaderCrcMismatch { .. }
+                | GptError.HeaderMyLbaMismatch { .. }
+                | GptError.InvalidUsableRange { .. }
+                | GptError.InvalidPartitionEntrySize { .. }
+                | GptError.InvalidPartitionEntryCount { .. }
+                | GptError.PartitionArrayOutOfBounds { .. }
+                | GptError.PartitionArrayCrcMismatch { .. }
+                | GptError.PrimaryBackupMismatch
+                | GptError.PartitionOutOfUsableRange { .. }
+                | GptError.OverlappingPartitions { .. }
+                | GptError.DuplicateUniqueGuid { .. }
+                | GptError.InvalidUtf16
+                | GptError.InvalidUtf8Name
+                | GptError.InvalidWriterInput => fail pri_err,
+            }
+            if opts.validate_partitions {
+                let arr: [u8] = image[bak.array_offset..bak.array_offset + bak.array_bytes_len]
+                validate_partition_entries(arr, bak.header, opts.require_nonzero_unique_guid)?
+            }
+            GptDiskView {
+                image: image,
+                block_size: block_size,
+                total_blocks: total_blocks,
+                mbr: mbr,
+                header: bak.header,
+                primary_header: .None,
+                backup_header: .Some(bak.header),
+                source: .BackupFallback,
+                array_offset: bak.array_offset,
+                array_bytes_len: bak.array_bytes_len,
+            }
+        }
+    }
+}
+
+/// Parse a GPT disk image with standard validation and automatic Primary->Backup fallback.
+pub fn GptDiskView.parse(image: [u8], block_size: BlockSize) -> GptDiskView fails { GptError } {
+    GptDiskView.parse_with(image, block_size, GptParseOptions.standard())?
+}
+
+/// Parse a GPT disk image with strict UEFI validation (Protective MBR + Primary & Backup GPT
+/// cross-checked + non-overlapping partitions + unique non-zero GUIDs).
+pub fn GptDiskView.parse_strict(image: [u8], block_size: BlockSize) -> GptDiskView fails { GptError } {
+    GptDiskView.parse_with(image, block_size, GptParseOptions.strict())?
+}
+
+/// Auto-detect logical block size (`512 B` vs `4096 B`) by probing the `"EFI PART"` signature
+/// at LBA 1 (offset 512 or 4096) or Backup LBA, then parse with standard options.
+pub fn GptDiskView.parse_auto(image: [u8]) -> GptDiskView fails { GptError } {
+    let has_512: bool = image.len() >= 1024u64 && read_u64_le(image, 512u64) == GPT_SIGNATURE
+    let has_4096: bool = image.len() >= 8192u64 && read_u64_le(image, 4096u64) == GPT_SIGNATURE
+    if has_512 {
+        GptDiskView.parse(image, BlockSize.bs_512())?
+    } else if has_4096 {
+        GptDiskView.parse(image, BlockSize.bs_4096())?
+    } else if image.len() >= 24576u64 && (image.len() % 4096u64) == 0u64
+        && read_u64_le(image, image.len() - 4096u64) == GPT_SIGNATURE
+    {
+        GptDiskView.parse(image, BlockSize.bs_4096())?
+    } else {
+        GptDiskView.parse(image, BlockSize.bs_512())?
+    }
+}
+
+/// Returns `true` if Primary GPT was invalid and the view fell back to Backup GPT.
+@inline(always)
+pub fn GptDiskView.is_backup_fallback(v: GptDiskView) -> bool {
+    v.source is .BackupFallback
+}
+
+/// Returns `true` if a valid Backup GPT Header was verified.
+@inline(always)
+pub fn GptDiskView.has_valid_backup(v: GptDiskView) -> bool {
+    v.backup_header is .Some(_)
+}
+
+/// Zero-allocation iterator over all active (used) partition entries in the active GPT array.
+pub fn GptDiskView.partitions(v: GptDiskView) -> GptPartitionIter from { v } {
+    GptPartitionIter {
+        array_bytes: v.image[v.array_offset..v.array_offset + v.array_bytes_len],
+        entry_size: v.header.size_of_partition_entry.to_u64(),
+        num_entries: v.header.number_of_partition_entries,
+        next_index: 0u32,
+        skip_unused: true,
+    }
+}
+
+/// Zero-allocation iterator over every slot (`0..number_of_partition_entries`), including unused slots.
+pub fn GptDiskView.all_partition_entries(v: GptDiskView) -> GptPartitionIter from { v } {
+    GptPartitionIter {
+        array_bytes: v.image[v.array_offset..v.array_offset + v.array_bytes_len],
+        entry_size: v.header.size_of_partition_entry.to_u64(),
+        num_entries: v.header.number_of_partition_entries,
+        next_index: 0u32,
+        skip_unused: false,
+    }
+}
+
+/// Count of active (non-unused) partitions on disk (zero-alloc).
+pub fn GptDiskView.active_partition_count(v: GptDiskView) -> u64 {
+    let it: GptPartitionIter = v.partitions()
+    let count: u64 = 0u64
+    loop {
+        let .Some(_) = it.next() else { break }
+        count += 1u64
+    }
+    count
+}
+
+/// Direct O(1) lookup of a partition slot by 0-based `index`.
+pub fn GptDiskView.get_partition(v: GptDiskView, index: u32) -> Option<GptPartitionEntryView> from { v } {
+    if index >= v.header.number_of_partition_entries {
+        return .None
+    }
+    let arr: [u8] = v.image[v.array_offset..v.array_offset + v.array_bytes_len]
+    let off: u64 = index.to_u64() * v.header.size_of_partition_entry.to_u64()
+    .Some(parse_entry_view_unchecked(arr, off, index))
+}
+
+/// Find the active partition with the given `unique_guid` (zero-alloc).
+pub fn GptDiskView.find_by_unique_guid(v: GptDiskView, unique_guid: Guid) -> Option<GptPartitionEntryView> from { v } {
+    let arr: [u8] = v.image[v.array_offset..v.array_offset + v.array_bytes_len]
+    let esz: u64 = v.header.size_of_partition_entry.to_u64()
+    let n: u32 = v.header.number_of_partition_entries
+    let idx: u32 = 0u32
+    while idx < n {
+        let off: u64 = idx.to_u64() * esz
+        let lo: u64 = read_u64_le(arr, off)
+        let hi: u64 = read_u64_le(arr, off + 8u64)
+        if (lo | hi) != 0u64 {
+            let e: GptPartitionEntryView = parse_entry_view_unchecked(arr, off, idx)
+            if e.unique_guid == unique_guid {
+                return .Some(e)
+            }
+        }
+        idx += 1u32
+    }
+    .None
+}
+
+/// Find the first active partition matching `type_guid` (zero-alloc).
+pub fn GptDiskView.find_first_by_type(v: GptDiskView, type_guid: Guid) -> Option<GptPartitionEntryView> from { v } {
+    let arr: [u8] = v.image[v.array_offset..v.array_offset + v.array_bytes_len]
+    let esz: u64 = v.header.size_of_partition_entry.to_u64()
+    let n: u32 = v.header.number_of_partition_entries
+    let idx: u32 = 0u32
+    while idx < n {
+        let off: u64 = idx.to_u64() * esz
+        let lo: u64 = read_u64_le(arr, off)
+        let hi: u64 = read_u64_le(arr, off + 8u64)
+        if (lo | hi) != 0u64 {
+            let e: GptPartitionEntryView = parse_entry_view_unchecked(arr, off, idx)
+            if e.type_guid == type_guid {
+                return .Some(e)
+            }
+        }
+        idx += 1u32
+    }
+    .None
+}
+
+/// Zero-copy slice of the raw bytes belonging to partition `entry` inside `v.image`.
+pub fn GptDiskView.partition_data_slice(v: GptDiskView, entry: GptPartitionEntryView) -> [u8] from { v } fails { GptError } {
+    let .Some(r) = entry.lba_range() else {
+        fail .PartitionOutOfUsableRange {
+            index: entry.index,
+            start_lba: entry.starting_lba,
+            end_lba: entry.ending_lba,
+        }
+    }
+    let start_b: u64 = r.start_byte(v.block_size)?
+    let end_b: u64 = r.end_byte_exclusive(v.block_size)?
+    if end_b > v.image.len() {
+        fail .Truncated { needed: end_b, available: v.image.len() }
+    }
+    v.image[start_b..end_b]
+}

@@ -1,0 +1,406 @@
+/// Canonical UEFI GPT + Protective MBR image writers:
+/// - `SliceGptWriter`: 100% zero-allocation writer (`@budget(max_heap_allocs: 0)`) writing
+///   directly into a caller-provided mutable byte buffer `[u8]`.
+/// - `GptDiskWriter`: ergonomic builder emitting complete `Vec<u8>` disk images.
+///
+/// Both emit canonical Protective MBR (LBA 0) + Primary GPT Header (LBA 1) + Primary
+/// Partition Entry Array + Backup Partition Entry Array + Backup GPT Header (last LBA),
+/// with exact IEEE CRC-32 checksums, for both 512 B and 4096 B sectors — 100% readable
+/// by upstream `gpt_disk_types` / `gpt_disk_io` and `sgdisk`/`parted`.
+namespace gpt_mbr
+
+/// Configuration describing the geometry and metadata layout of a GPT disk image.
+@derive(Copy, Eq, Show)
+pub struct GptDiskConfig {
+    pub block_size: BlockSize
+    pub total_blocks: u64
+    pub disk_guid: Guid
+    pub num_partition_entries: u32
+    pub partition_entry_size: u32
+    pub write_protective_mbr: bool
+    pub write_backup: bool
+}
+
+/// Create a standard UEFI GPT configuration (`128` entries of `128` bytes,
+/// Protective MBR enabled, Primary + Backup GPT enabled).
+pub fn GptDiskConfig.new(block_size: BlockSize, total_blocks: u64, disk_guid: Guid) -> GptDiskConfig {
+    GptDiskConfig {
+        block_size: block_size,
+        total_blocks: total_blocks,
+        disk_guid: disk_guid,
+        num_partition_entries: GPT_DEFAULT_NUM_ENTRIES,
+        partition_entry_size: GPT_ENTRY_MIN_SIZE,
+        write_protective_mbr: true,
+        write_backup: true,
+    }
+}
+
+/// Exact byte length of one Partition Entry Array (`num_partition_entries * partition_entry_size`).
+pub fn GptDiskConfig.array_bytes(cfg: GptDiskConfig) -> u64 fails { GptError } {
+    checked_mul_u64(cfg.num_partition_entries.to_u64(), cfg.partition_entry_size.to_u64())?
+}
+
+/// Number of logical blocks occupied by one Partition Entry Array.
+pub fn GptDiskConfig.array_blocks(cfg: GptDiskConfig) -> u64 fails { GptError } {
+    let bytes: u64 = cfg.array_bytes()?
+    div_ceil_u64(bytes, cfg.block_size.to_u64())
+}
+
+/// First usable LBA (`2 + array_blocks`).
+pub fn GptDiskConfig.first_usable_lba(cfg: GptDiskConfig) -> u64 fails { GptError } {
+    checked_add_u64(2u64, cfg.array_blocks()?)?
+}
+
+/// Starting LBA of the Backup Partition Entry Array (`total_blocks - 1 - array_blocks`).
+pub fn GptDiskConfig.backup_array_lba(cfg: GptDiskConfig) -> u64 fails { GptError } {
+    let ab: u64 = cfg.array_blocks()?
+    if cfg.total_blocks <= ab + 1u64 {
+        fail .InvalidDiskSize { bytes: cfg.total_blocks * cfg.block_size.to_u64(), block_size: cfg.block_size.to_u32() }
+    }
+    cfg.total_blocks - 1u64 - ab
+}
+
+/// Last usable LBA (`total_blocks - 2 - array_blocks`).
+pub fn GptDiskConfig.last_usable_lba(cfg: GptDiskConfig) -> u64 fails { GptError } {
+    let bak_lba: u64 = cfg.backup_array_lba()?
+    if bak_lba == 0u64 {
+        fail .InvalidWriterInput
+    }
+    bak_lba - 1u64
+}
+
+/// Exact image byte length (`total_blocks * block_size`).
+pub fn GptDiskConfig.image_size_bytes(cfg: GptDiskConfig) -> u64 fails { GptError } {
+    checked_mul_u64(cfg.total_blocks, cfg.block_size.to_u64())?
+}
+
+/// Validate configuration parameters and verify room for at least 1 usable LBA.
+pub fn GptDiskConfig.validate(cfg: GptDiskConfig) fails { GptError } {
+    if cfg.block_size.to_u32() < MIN_BLOCK_SIZE {
+        fail .InvalidBlockSize { block_size: cfg.block_size.to_u32() }
+    }
+    if cfg.num_partition_entries == 0u32 || cfg.num_partition_entries > MAX_PARTITION_ENTRIES {
+        fail .InvalidPartitionEntryCount { count: cfg.num_partition_entries }
+    }
+    if cfg.partition_entry_size < GPT_ENTRY_MIN_SIZE
+        || !is_power_of_two_u32(cfg.partition_entry_size)
+        || cfg.partition_entry_size > cfg.block_size.to_u32()
+    {
+        fail .InvalidPartitionEntrySize { entry_size: cfg.partition_entry_size }
+    }
+    let _ = cfg.image_size_bytes()?
+    let first: u64 = cfg.first_usable_lba()?
+    let last: u64 = cfg.last_usable_lba()?
+    if first > last {
+        fail .InvalidUsableRange { first_lba: first, last_lba: last }
+    }
+}
+
+priv fn zero_range(mut dst: [u8], start: u64, len: u64) {
+    let i: u64 = 0u64
+    while i < len {
+        dst[start + i] = 0u8
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SliceGptWriter — 100% Zero-Allocation Writer (@budget(max_heap_allocs: 0))
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation GPT + Protective MBR writer operating directly on a caller-supplied
+/// mutable byte buffer `mut dst: [u8]`.
+@derive(Copy, Eq, Show)
+pub struct SliceGptWriter {
+    pub config: GptDiskConfig
+    pub first_usable_lba: u64
+    pub last_usable_lba: u64
+    pub primary_array_offset: u64
+    pub backup_array_offset: u64
+    pub array_bytes_len: u64
+    pub array_padded_bytes: u64
+    pub next_slot: u32
+}
+
+/// Initialize GPT metadata regions inside `mut dst` (zeroing LBA 0, LBA 1, Primary Array,
+/// Backup Array, and last LBA, and writing the Protective MBR at LBA 0 if configured).
+/// Leaves the usable partition data area untouched so pre-populated partition payloads are preserved.
+pub fn SliceGptWriter.init(cfg: GptDiskConfig, mut dst: [u8]) -> SliceGptWriter fails { GptError } {
+    cfg.validate()?
+    let img_bytes: u64 = cfg.image_size_bytes()?
+    if dst.len() < img_bytes {
+        fail .BufferTooSmall { needed: img_bytes, available: dst.len() }
+    }
+    let bsz: u64 = cfg.block_size.to_u64()
+    let arr_bytes: u64 = cfg.array_bytes()?
+    let arr_blocks: u64 = cfg.array_blocks()?
+    let arr_padded: u64 = checked_mul_u64(arr_blocks, bsz)?
+    let first_usable: u64 = cfg.first_usable_lba()?
+    let last_usable: u64 = cfg.last_usable_lba()?
+    let bak_arr_lba: u64 = cfg.backup_array_lba()?
+    let pri_arr_off: u64 = 2u64 * bsz
+    let bak_arr_off: u64 = checked_mul_u64(bak_arr_lba, bsz)?
+    let bak_hdr_off: u64 = checked_mul_u64(cfg.total_blocks - 1u64, bsz)?
+
+    // Clear LBA 0 (MBR), LBA 1 (Primary Header), Primary Array, Backup Array, Backup Header.
+    zero_range(mut dst, 0u64, bsz)
+    zero_range(mut dst, bsz, bsz)
+    zero_range(mut dst, pri_arr_off, arr_padded)
+    if cfg.write_backup {
+        zero_range(mut dst, bak_arr_off, arr_padded)
+        zero_range(mut dst, bak_hdr_off, bsz)
+    }
+
+    if cfg.write_protective_mbr {
+        let pmbr: MasterBootRecord = MasterBootRecord.protective(cfg.total_blocks)
+        let _ = write_mbr_block_into(pmbr, cfg.block_size, mut dst[0u64..bsz])?
+    }
+
+    SliceGptWriter {
+        config: cfg,
+        first_usable_lba: first_usable,
+        last_usable_lba: last_usable,
+        primary_array_offset: pri_arr_off,
+        backup_array_offset: bak_arr_off,
+        array_bytes_len: arr_bytes,
+        array_padded_bytes: arr_padded,
+        next_slot: 0u32,
+    }
+}
+
+/// Write a custom Master Boot Record (Legacy, Protective, or Hybrid) into LBA 0.
+pub fn SliceGptWriter.write_custom_mbr(
+    w: SliceGptWriter,
+    mut dst: [u8],
+    mbr: MasterBootRecord,
+) fails { GptError } {
+    let bsz: u64 = w.config.block_size.to_u64()
+    if dst.len() < bsz {
+        fail .BufferTooSmall { needed: bsz, available: dst.len() }
+    }
+    let _ = write_mbr_block_into(mbr, w.config.block_size, mut dst[0u64..bsz])?
+}
+
+/// Write a validated active partition entry at explicit 0-based slot `index`,
+/// checking usable bounds, non-overlap, and `unique_guid` uniqueness against all other slots.
+pub fn SliceGptWriter.set_partition_at(
+    w: SliceGptWriter,
+    mut dst: [u8],
+    index: u32,
+    entry: GptPartitionEntry,
+) fails { GptError } {
+    if index >= w.config.num_partition_entries {
+        fail .InvalidWriterInput
+    }
+    if !entry.is_used() {
+        fail .InvalidWriterInput
+    }
+    if entry.starting_lba > entry.ending_lba
+        || entry.starting_lba < w.first_usable_lba
+        || entry.ending_lba > w.last_usable_lba
+    {
+        fail .PartitionOutOfUsableRange {
+            index: index,
+            start_lba: entry.starting_lba,
+            end_lba: entry.ending_lba,
+        }
+    }
+
+    let img_bytes: u64 = w.config.image_size_bytes()?
+    if dst.len() < img_bytes {
+        fail .BufferTooSmall { needed: img_bytes, available: dst.len() }
+    }
+
+    let esz: u64 = w.config.partition_entry_size.to_u64()
+    let arr_base: u64 = w.primary_array_offset
+
+    // Validate against all other currently written active slots (0 heap allocations).
+    let j: u32 = 0u32
+    while j < w.config.num_partition_entries {
+        if j != index {
+            let off_j: u64 = arr_base + j.to_u64() * esz
+            let lo_j: u64 = read_u64_le(dst, off_j)
+            let hi_j: u64 = read_u64_le(dst, off_j + 8u64)
+            if (lo_j | hi_j) != 0u64 {
+                let start_j: u64 = read_u64_le(dst, off_j + 32u64)
+                let end_j: u64 = read_u64_le(dst, off_j + 40u64)
+                if entry.starting_lba <= end_j && start_j <= entry.ending_lba {
+                    fail .OverlappingPartitions { first_index: j, second_index: index }
+                }
+                let ug_j: Guid = Guid.from_slice(dst[off_j + 16u64..off_j + 32u64])?
+                if ug_j == entry.unique_guid {
+                    fail .DuplicateUniqueGuid { first_index: j, second_index: index }
+                }
+            }
+        }
+        j += 1u32
+    }
+
+    let pri_off: u64 = w.primary_array_offset + index.to_u64() * esz
+    zero_range(mut dst, pri_off, esz)
+    let _ = entry.write_into(mut dst[pri_off..pri_off + 128u64])?
+
+    if w.config.write_backup {
+        let bak_off: u64 = w.backup_array_offset + index.to_u64() * esz
+        zero_range(mut dst, bak_off, esz)
+        let _ = entry.write_into(mut dst[bak_off..bak_off + 128u64])?
+    }
+}
+
+/// Append a validated active partition entry into the next free slot (`0, 1, ...`).
+/// Returns the assigned 0-based slot index.
+pub fn SliceGptWriter.add_partition(
+    mut w: SliceGptWriter,
+    mut dst: [u8],
+    entry: GptPartitionEntry,
+) -> u32 fails { GptError } {
+    if w.next_slot >= w.config.num_partition_entries {
+        fail .InvalidWriterInput
+    }
+    let slot: u32 = w.next_slot
+    w.set_partition_at(mut dst, slot, entry)?
+    w.next_slot += 1u32
+    slot
+}
+
+/// Finalize the GPT disk image in `mut dst`: computes `partition_entry_array_crc32`,
+/// builds and writes Primary GPT Header (LBA 1) and Backup GPT Header (last LBA) with exact
+/// IEEE CRC-32 checksums, and returns `(primary_header, backup_header)`.
+pub fn SliceGptWriter.finish(
+    w: SliceGptWriter,
+    mut dst: [u8],
+) -> (GptHeader, GptHeader) fails { GptError } {
+    let img_bytes: u64 = w.config.image_size_bytes()?
+    if dst.len() < img_bytes {
+        fail .BufferTooSmall { needed: img_bytes, available: dst.len() }
+    }
+    let bsz: u64 = w.config.block_size.to_u64()
+    let arr_crc: u32 = crc32_ieee(dst[w.primary_array_offset..w.primary_array_offset + w.array_bytes_len])
+    let last_lba: u64 = w.config.total_blocks - 1u64
+    let bak_arr_lba: u64 = w.config.backup_array_lba()?
+
+    let pri: GptHeader = GptHeader {
+        signature: GPT_SIGNATURE,
+        revision: GPT_REVISION_1_0,
+        header_size: GPT_HEADER_MIN_SIZE,
+        header_crc32: 0u32,
+        reserved: 0u32,
+        my_lba: 1u64,
+        alternate_lba: last_lba,
+        first_usable_lba: w.first_usable_lba,
+        last_usable_lba: w.last_usable_lba,
+        disk_guid: w.config.disk_guid,
+        partition_entry_lba: 2u64,
+        number_of_partition_entries: w.config.num_partition_entries,
+        size_of_partition_entry: w.config.partition_entry_size,
+        partition_entry_array_crc32: arr_crc,
+    }
+    pri.header_crc32 = pri.calculate_crc32()
+
+    let bak: GptHeader = GptHeader {
+        signature: GPT_SIGNATURE,
+        revision: GPT_REVISION_1_0,
+        header_size: GPT_HEADER_MIN_SIZE,
+        header_crc32: 0u32,
+        reserved: 0u32,
+        my_lba: last_lba,
+        alternate_lba: 1u64,
+        first_usable_lba: w.first_usable_lba,
+        last_usable_lba: w.last_usable_lba,
+        disk_guid: w.config.disk_guid,
+        partition_entry_lba: bak_arr_lba,
+        number_of_partition_entries: w.config.num_partition_entries,
+        size_of_partition_entry: w.config.partition_entry_size,
+        partition_entry_array_crc32: arr_crc,
+    }
+    bak.header_crc32 = bak.calculate_crc32()
+
+    // Write Primary Header at LBA 1 (zeroing rest of block).
+    zero_range(mut dst, bsz, bsz)
+    let _ = pri.write_into(mut dst[bsz..bsz + GPT_HEADER_MIN_SIZE.to_u64()])?
+
+    // Write Backup Header at last LBA (zeroing rest of block) when enabled.
+    if w.config.write_backup {
+        let bak_hdr_off: u64 = last_lba * bsz
+        zero_range(mut dst, bak_hdr_off, bsz)
+        let _ = bak.write_into(mut dst[bak_hdr_off..bak_hdr_off + GPT_HEADER_MIN_SIZE.to_u64()])?
+    }
+
+    (pri, bak)
+}
+
+// ---------------------------------------------------------------------------
+// GptDiskWriter — Ergonomic Vec<u8> Disk Image Builder
+// ---------------------------------------------------------------------------
+
+/// High-level canonical GPT + Protective MBR image builder producing an owned `Vec<u8>`.
+pub struct GptDiskWriter {
+    pub config: GptDiskConfig
+    priv entries: Vec<GptPartitionEntry>
+    priv custom_mbr: Option<MasterBootRecord>
+}
+
+pub fn GptDiskWriter.new(cfg: GptDiskConfig) -> GptDiskWriter fails { GptError } {
+    cfg.validate()?
+    GptDiskWriter {
+        config: cfg,
+        entries: Vec.new<GptPartitionEntry>(),
+        custom_mbr: .None,
+    }
+}
+
+/// Override the Protective MBR with a custom Legacy or Hybrid MBR.
+pub fn GptDiskWriter.set_custom_mbr(mut w: GptDiskWriter, mbr: MasterBootRecord) {
+    w.custom_mbr = .Some(mbr)
+}
+
+/// Add a pre-built `GptPartitionEntry` to the builder. Returns its 0-based slot index.
+pub fn GptDiskWriter.add_entry(mut w: GptDiskWriter, entry: GptPartitionEntry) -> u32 fails { GptError } {
+    if !entry.is_used() {
+        fail .InvalidWriterInput
+    }
+    let idx: u64 = w.entries.len()
+    if idx >= w.config.num_partition_entries.to_u64() {
+        fail .InvalidWriterInput
+    }
+    w.entries.push(entry)
+    idx.to_u32()
+}
+
+/// Add a partition with UTF-8 `name` to the builder. Returns its 0-based slot index.
+pub fn GptDiskWriter.add_partition(
+    mut w: GptDiskWriter,
+    type_guid: Guid,
+    unique_guid: Guid,
+    starting_lba: u64,
+    ending_lba: u64,
+    attributes: GptAttributes,
+    name: str,
+) -> u32 fails { GptError } {
+    let entry: GptPartitionEntry = GptPartitionEntry.new(
+        type_guid,
+        unique_guid,
+        starting_lba,
+        ending_lba,
+        attributes,
+        name,
+    )?
+    w.add_entry(entry)?
+}
+
+/// Render the complete GPT + MBR binary disk image (`Vec<u8>`) with valid IEEE CRC-32 checksums.
+pub fn GptDiskWriter.finish(w: GptDiskWriter) -> Vec<u8> fails { GptError } {
+    let img_bytes: u64 = w.config.image_size_bytes()?
+    let buf: Vec<u8> = Vec.filled<u8>(img_bytes, 0u8)
+    let sw: SliceGptWriter = SliceGptWriter.init(w.config, mut buf.slice_mut(0u64, img_bytes))?
+    if w.custom_mbr is .Some(mbr) {
+        sw.write_custom_mbr(mut buf.slice_mut(0u64, img_bytes), mbr)?
+    }
+    let i: u64 = 0u64
+    while i < w.entries.len() {
+        let _ = sw.add_partition(mut buf.slice_mut(0u64, img_bytes), w.entries[i])?
+        i += 1u64
+    }
+    let _ = sw.finish(mut buf.slice_mut(0u64, img_bytes))?
+    buf
+}
