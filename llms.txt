@@ -1,0 +1,26 @@
+# gpt-mbr (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-alloc UEFI GPT (512B/4096B, Primary+Backup, IEEE CRC-32, 22 Type GUIDs, UTF-16LE) & Legacy/Protective MBR partition codec + SliceGptWriter
+
+- Version: v0.1.0
+- Package name: gpt_mbr
+- Install: `blood pkg add github:Blood-Libs/gpt-mbr@v0.1.0 --name gpt_mbr`
+- License: Apache-2.0
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Text, Search & Unicode
+- Repository: https://github.com/Blood-Libs/gpt-mbr
+- Docs: https://blood-libs.github.io/gpt-mbr/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.016 ms vs Rust 0.190 ms (11.83x Rust/Blood)
+- WASM32: Blood 0.073 ms vs Rust 0.225 ms
+- Native ELF: Blood 160.6 KiB vs Rust 306.7 KiB (-48%)
+- Peak RSS: Blood 1884 KiB vs Rust 2200 KiB (-14%)
+
+## Modules (5 source files, 4509 LOC, 22 pub fn)
+- `error.blood` (592 LOC, 18 pub fn, 16 pub types)
+- `gpt.blood` (1016 LOC, 1 pub fn, 13 pub types)
+- `guid.blood` (483 LOC, 1 pub fn, 26 pub types)
+- `mbr.blood` (566 LOC, 2 pub fn, 26 pub types)
+- `writer.blood` (406 LOC, 0 pub fn, 3 pub types)
